@@ -17,6 +17,7 @@ from typing import Any
 PYTHON_BIN = sys.executable or "python3"
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BRIDGE_SCRIPT = os.path.join(PLUGIN_ROOT, "scripts", "telegram_bridge.py")
+CRON_DAEMON_SCRIPT = os.path.join(PLUGIN_ROOT, "scripts", "cron_daemon.py")
 SIDECARS_DIR = os.path.expanduser("~/.gemini/config/sidecars")
 
 
@@ -126,6 +127,49 @@ def cmd_routine(args: argparse.Namespace) -> int:
     return _write_sidecar(sidecar_id, config, dry_run=args.dry_run, force=args.force)
 
 
+def cmd_cron_daemon(args: argparse.Namespace) -> int:
+    sidecar_id = _validate_slug(args.name)
+    config: dict[str, Any] = {
+        "display_name": "Hermes Cron Daemon",
+        "description": (
+            "One-time approved dynamic cron scheduler daemon for AGY Hermes Kit. "
+            "Executes jobs managed via `cron_manage` MCP or `/cron` Telegram command "
+            "using unmodified agentapi/agy."
+        ),
+        "command": PYTHON_BIN,
+        "args": [CRON_DAEMON_SCRIPT],
+        "restart_policy": "on-failure",
+        "env": {
+            "ANTIGRAVITY_MODEL": "gemini-helium-high",
+            "HERMES_CRON_POLL_S": "20",
+            "TELEGRAM_BOT_TOKEN": "${TELEGRAM_BOT_TOKEN}",
+            "TELEGRAM_DEFAULT_CHAT_ID": "${TELEGRAM_DEFAULT_CHAT_ID}",
+        },
+        "arguments": [
+            {
+                "key": "TELEGRAM_BOT_TOKEN",
+                "description": "Optional: Bot token issued by @BotFather for sending cron digests to Telegram (leave empty to skip Telegram delivery).",
+                "string_arg": {
+                    "placeholder": "optional: 123456:ABC-DEF..."
+                },
+            },
+            {
+                "key": "TELEGRAM_DEFAULT_CHAT_ID",
+                "description": "Optional: Default numeric Telegram chat ID for cron digests.",
+                "string_arg": {
+                    "placeholder": "optional: 123456789"
+                },
+            },
+        ],
+        "agent_permissions": {
+            "access_grants": [
+                "mcp(agy-hermes-kit-memory/*)",
+            ]
+        },
+    }
+    return _write_sidecar(sidecar_id, config, dry_run=args.dry_run, force=args.force)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Install standalone global Antigravity sidecars for Hermes Kit."
@@ -153,6 +197,16 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--dry-run", action="store_true", help="Print sidecar.json without writing.")
     rt.add_argument("--force", action="store_true", help="Overwrite an existing sidecar.json.")
     rt.set_defaults(func=cmd_routine)
+
+    cd = sub.add_parser("cron-daemon", help="Install the one-time dynamic cron scheduler daemon sidecar.")
+    cd.add_argument(
+        "--name",
+        default="hermes-cron-daemon",
+        help="Sidecar folder ID under ~/.gemini/config/sidecars/ (default: hermes-cron-daemon).",
+    )
+    cd.add_argument("--dry-run", action="store_true", help="Print sidecar.json without writing.")
+    cd.add_argument("--force", action="store_true", help="Overwrite an existing sidecar.json.")
+    cd.set_defaults(func=cmd_cron_daemon)
 
     return parser
 

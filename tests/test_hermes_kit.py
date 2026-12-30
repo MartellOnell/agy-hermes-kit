@@ -22,6 +22,8 @@ PYTHON_BIN = sys.executable
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import cron_daemon  # noqa: E402
+import cron_store  # noqa: E402
 import memory_store  # noqa: E402
 import skill_store  # noqa: E402
 import telegram_bridge  # noqa: E402
@@ -52,7 +54,7 @@ class TestHermesKitManifests(unittest.TestCase):
         }
         self.assertEqual(set(manifest.keys()) - allowed, set())
         self.assertEqual(manifest["name"], "agy-hermes-kit")
-        self.assertEqual(manifest["version"], "1.1.0")
+        self.assertEqual(manifest["version"], "1.2.0")
         self.assertLessEqual(len(manifest.get("suggestedPrompts", [])), 3)
         self.assertTrue((REPO_ROOT / manifest["logo"]).is_file())
 
@@ -83,11 +85,13 @@ class TestHermesKitMemoryAndMCP(unittest.TestCase):
             db_path = os.path.join(td, "memory.db")
             mem_dir = os.path.join(td, "memories")
             skills_dir = os.path.join(td, "skills")
+            cron_file = os.path.join(td, "cron_jobs.json")
             env = dict(
                 os.environ,
                 HERMES_MEMORY_DB=db_path,
                 HERMES_MEMORIES_DIR=mem_dir,
                 HERMES_SKILLS_DIR=skills_dir,
+                HERMES_CRON_JOBS_FILE=cron_file,
             )
 
             res = self._run_mcp(
@@ -115,12 +119,16 @@ class TestHermesKitMemoryAndMCP(unittest.TestCase):
                     {"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "memory_delete", "arguments": {"memory_id": 1}}},
                     {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "skill_manage", "arguments": {"action": "create", "name": "mcp-demo-skill", "description": "Demo skill created via MCP.", "body": "# Demo\n\nRun step 1."}}},
                     {"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "skill_manage", "arguments": {"action": "list"}}},
+                    {"jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": {"name": "cron_manage", "arguments": {"action": "add", "id": "mcp-daily", "name": "MCP Daily", "cron": "CRON_TZ=UTC+6 @daily", "prompt": "Check daily summary"}}},
+                    {"jsonrpc": "2.0", "id": 24, "method": "tools/call", "params": {"name": "cron_manage", "arguments": {"action": "list"}}},
                 ],
             )
 
             tools = res[2]["result"]["tools"]
-            self.assertEqual(len(tools), 12)
-            self.assertIn("skill_manage", [t["name"] for t in tools])
+            self.assertEqual(len(tools), 13)
+            tool_names = [t["name"] for t in tools]
+            self.assertIn("skill_manage", tool_names)
+            self.assertIn("cron_manage", tool_names)
 
             self.assertTrue(json.loads(res[4]["result"]["content"][0]["text"])["duplicate"])
             self.assertTrue(res[7]["result"]["isError"])
@@ -150,6 +158,12 @@ class TestHermesKitMemoryAndMCP(unittest.TestCase):
             listed = json.loads(res[22]["result"]["content"][0]["text"])
             self.assertEqual(listed["summary"]["active"], 1)
             self.assertEqual(listed["skills"][0]["name"], "mcp-demo-skill")
+
+            self.assertFalse(res[23]["result"]["isError"])
+            cron_listed = json.loads(res[24]["result"]["content"][0]["text"])
+            self.assertEqual(cron_listed["count"], 1)
+            self.assertEqual(cron_listed["jobs"][0]["id"], "mcp-daily")
+            self.assertTrue(cron_listed["jobs"][0]["next_run_at"])
 
     def test_session_search_fts5_and_incremental_sync(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -287,6 +301,71 @@ class TestRuntimeNudgeHooks(unittest.TestCase):
                 disabled_env,
             )
             self.assertEqual(off, {})
+
+    def test_pre_invocation_token_threshold_and_combined_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_file = os.path.join(td, "hook_state.json")
+            mem_dir = os.path.join(td, "memories")
+            tf = pathlib.Path(td) / "transcript.jsonl"
+            tf.write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hi"}) + "\n"
+                + json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "input_tokens": 40_000,
+                    "cache_read_tokens": 65_000,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            env = dict(
+                os.environ,
+                HERMES_HOOK_STATE_FILE=state_file,
+                HERMES_MEMORIES_DIR=mem_dir,
+                HERMES_MEMORY_NUDGE_STEPS="50",
+                HERMES_MEMORY_NUDGE_TOKENS="100000",
+            )
+
+            # Fires at step 5 (< 50) purely due to 105k context tokens
+            first = self._run_hook(
+                "PreInvocation",
+                {"conversationId": "ctok", "invocationNum": 0, "initialNumSteps": 5, "transcriptPath": str(tf)},
+                env,
+            )
+            self.assertEqual(set(first.keys()), {"injectSteps"})
+            msg = first["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("~105k context tokens", msg)
+
+            # Repeat in same token bucket (120k) -> suppressed
+            with tf.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "input_tokens": 20_000,
+                    "cache_read_tokens": 100_000,
+                }) + "\n")
+            dup = self._run_hook(
+                "PreInvocation",
+                {"conversationId": "ctok", "invocationNum": 0, "initialNumSteps": 6, "transcriptPath": str(tf)},
+                env,
+            )
+            self.assertEqual(dup, {})
+
+            # Crossing both step=52 and tokens=210k yields ONE combined nudge
+            with tf.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "input_tokens": 10_000,
+                    "cache_read_tokens": 200_000,
+                }) + "\n")
+            second = self._run_hook(
+                "PreInvocation",
+                {"conversationId": "ctok", "invocationNum": 0, "initialNumSteps": 52, "transcriptPath": str(tf)},
+                env,
+            )
+            msg2 = second["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("step 52", msg2)
+            self.assertIn("~210k context tokens", msg2)
 
     def test_stop_hook_queues_and_force_review(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -533,6 +612,98 @@ class TestSkillStore(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(skills_dir, "raw-skill")))
 
 
+class TestCronStoreAndDaemon(unittest.TestCase):
+    def test_cron_parser_matcher_and_crud(self) -> None:
+        # Invalid expressions rejected
+        with self.assertRaises(ValueError):
+            cron_store.parse_cron_expr("bad cron")
+        with self.assertRaises(ValueError):
+            cron_store.parse_cron_expr("60 * * * *")
+        with self.assertRaises(ValueError):
+            cron_store.parse_cron_expr("CRON_TZ=Mars/Olympus 0 9 * * *")
+
+        # CRON_TZ=UTC+6 daily 09:00 == 03:00 UTC
+        when_match = dt.datetime(2026, 12, 30, 3, 0, tzinfo=dt.timezone.utc)
+        when_miss = dt.datetime(2026, 12, 30, 9, 0, tzinfo=dt.timezone.utc)
+        self.assertTrue(cron_store.cron_matches("CRON_TZ=UTC+6 0 9 * * *", when_match))
+        self.assertFalse(cron_store.cron_matches("CRON_TZ=UTC+6 0 9 * * *", when_miss))
+
+        # Sunday as 7 and step */15
+        sunday = dt.datetime(2026, 12, 27, 10, 30, tzinfo=dt.timezone.utc)
+        self.assertTrue(cron_store.cron_matches("*/15 10 * * 7", sunday))
+        nxt = cron_store.next_run_time("@daily", after=dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.timezone.utc))
+        self.assertEqual(nxt, dt.datetime(2026, 12, 31, 0, 0, tzinfo=dt.timezone.utc))
+
+        with tempfile.TemporaryDirectory() as td:
+            jobs_file = os.path.join(td, "cron_jobs.json")
+            # Secret guard on prompt
+            with self.assertRaises(ValueError):
+                cron_store.manage_cron(
+                    "add",
+                    id="bad-job",
+                    name="Bad",
+                    cron="@daily",
+                    prompt="token=sk-1234567890abcdefghijklmnop",
+                    jobs_path=jobs_file,
+                )
+
+            added = cron_store.manage_cron(
+                "add",
+                id="morning",
+                name="Morning Digest",
+                cron="CRON_TZ=UTC 0 9 * * *",
+                prompt="Send morning digest",
+                jobs_path=jobs_file,
+            )
+            self.assertTrue(added["job"]["enabled"])
+            self.assertTrue(added["job"]["next_run_at"])
+
+            cron_store.manage_cron("pause", id="morning", jobs_path=jobs_file)
+            self.assertEqual(cron_store.get_due_jobs(now=dt.datetime(2026, 12, 30, 9, 0, tzinfo=dt.timezone.utc), jobs_path=jobs_file), [])
+
+            cron_store.manage_cron("resume", id="morning", jobs_path=jobs_file)
+            cron_store.manage_cron("update", id="morning", cron="*/5 * * * *", jobs_path=jobs_file)
+            cron_store.manage_cron("run_now", id="morning", jobs_path=jobs_file)
+            due_manual = cron_store.get_due_jobs(now=dt.datetime(2026, 12, 30, 9, 2, tzinfo=dt.timezone.utc), jobs_path=jobs_file)
+            self.assertEqual(len(due_manual), 1)
+            self.assertTrue(due_manual[0][2])
+
+            cron_store.manage_cron("remove", id="morning", jobs_path=jobs_file)
+            self.assertEqual(cron_store.manage_cron("list", jobs_path=jobs_file)["count"], 0)
+
+    def test_cron_daemon_tick_executes_once_per_slot_and_notifies(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            jobs_file = os.path.join(td, "cron_jobs.json")
+            cron_store.manage_cron(
+                "add",
+                id="digest",
+                name="Digest",
+                cron="CRON_TZ=UTC 0 9 * * *",
+                prompt="Run digest",
+                notify_telegram_chat_id="42",
+                jobs_path=jobs_file,
+            )
+            tick_time = dt.datetime(2026, 12, 30, 9, 0, 15, tzinfo=dt.timezone.utc)
+
+            def fake_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"conversationId": "conv-cron-1"}', stderr="")
+
+            with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok-123"}, clear=False), \
+                 mock.patch.object(cron_daemon.subprocess, "run", side_effect=fake_run) as m_run, \
+                 mock.patch.object(telegram_bridge, "_wait_for_transcript_reply", return_value="Digest text"), \
+                 mock.patch.object(telegram_bridge, "_send_tg_message") as m_tg:
+                first = cron_daemon.run_tick("agentapi", now=tick_time, jobs_path=jobs_file, wait=True)
+                second = cron_daemon.run_tick("agentapi", now=tick_time, jobs_path=jobs_file, wait=True)
+
+            self.assertEqual(len(first), 1)
+            self.assertEqual(first[0]["status"], "ok")
+            self.assertEqual(first[0]["conv_id"], "conv-cron-1")
+            self.assertEqual(second, [])  # same minute slot deduplicated
+            m_run.assert_called_once()
+            m_tg.assert_called_once()
+            self.assertIn("Digest text", m_tg.call_args.args[2])
+
+
 class TestTelegramBridgeAndInstaller(unittest.TestCase):
     def test_model_resolution_and_agentapi_commands(self) -> None:
         self.assertEqual(telegram_bridge._default_model(), "gemini-helium-high")
@@ -614,6 +785,15 @@ class TestTelegramBridgeAndInstaller(unittest.TestCase):
             self.assertIsNone(local_path)
             self.assertIn("слишком большой", err or "")
             self.assertNotIn("SUPER_SECRET_BOT_TOKEN", err or "")
+
+            # Voice attachment includes read_file hint
+            voice_msg = {"voice": {"file_id": "v1", "file_unique_id": "vu1", "file_size": 512}}
+            voice_path = os.path.join(td, "123_voice_vu1.ogg")
+            with mock.patch.object(
+                telegram_bridge, "_download_tg_file", return_value=(voice_path, None)
+            ):
+                voice_out = telegram_bridge._extract_incoming_message("SECRET", voice_msg, media_dir=td)
+            self.assertIn("read_file", voice_out or "")
 
     def test_transcript_watcher_ignores_tool_calls(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -820,6 +1000,73 @@ class TestTelegramBridgeAndInstaller(unittest.TestCase):
             check=True,
         )
         self.assertIn('"builtin": "schedule"', r_rt.stdout)
+
+        r_cd = subprocess.run(
+            [PYTHON_BIN, str(SCRIPTS_DIR / "install_sidecar.py"), "cron-daemon", "--dry-run"],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertIn("cron_daemon.py", r_cd.stdout)
+        self.assertIn("mcp(agy-hermes-kit-memory/*)", r_cd.stdout)
+
+    def test_telegram_sessions_switch_retry_and_cron_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sess_file = os.path.join(td, "telegram_sessions.json")
+            jobs_file = os.path.join(td, "cron_jobs.json")
+            sent: list[str] = []
+
+            def fake_send(tok, cid, text):
+                sent.append(text)
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "ANTIGRAVITY_EXECUTABLE_DATA_DIR": td,
+                    "HERMES_CRON_JOBS_FILE": jobs_file,
+                },
+                clear=False,
+            ), mock.patch.object(telegram_bridge, "_send_tg_message", side_effect=fake_send):
+                sessions: dict[str, str] = {}
+                models: dict[str, str] = {}
+
+                # Seed 2 conversations via mocked agentapi
+                call_seq = iter([("reply-1", "conv-11111111"), ("reply-2", "conv-22222222"), ("reply-retry", "conv-11111111")])
+                with mock.patch.object(
+                    telegram_bridge, "_run_agentapi", side_effect=lambda **kw: next(call_seq)
+                ):
+                    telegram_bridge._handle_message("tok", "agentapi", sessions, models, 99, "Первый запрос")
+                    telegram_bridge._handle_message("tok", "agentapi", sessions, models, 99, "/new")
+                    telegram_bridge._handle_message("tok", "agentapi", sessions, models, 99, "Второй запрос")
+
+                    sent.clear()
+                    telegram_bridge._handle_message("tok", "agentapi", sessions, models, 99, "/sessions")
+                    self.assertIn("conv-222", sent[-1])
+                    self.assertIn("conv-111", sent[-1])
+
+                    telegram_bridge._handle_message("tok", "agentapi", sessions, models, 99, "/switch 2")
+                    self.assertEqual(sessions["99"], "conv-11111111")
+
+                    sent.clear()
+                    telegram_bridge._handle_message("tok", "agentapi", sessions, models, 99, "/retry")
+                    self.assertEqual(sent[-1], "reply-retry")
+
+                # /cron commands
+                cron_store.manage_cron(
+                    "add", id="nightly", name="Nightly", cron="@daily", prompt="Summary", jobs_path=jobs_file
+                )
+                sent.clear()
+                telegram_bridge._handle_message("tok", "agentapi", sessions, models, 99, "/cron")
+                self.assertIn("nightly [ON]", sent[-1])
+                telegram_bridge._handle_message("tok", "agentapi", sessions, models, 99, "/cron pause nightly")
+                self.assertIn("паузу", sent[-1])
+                telegram_bridge._handle_message("tok", "agentapi", sessions, models, 99, "/cron resume nightly")
+                self.assertIn("возобновлена", sent[-1])
+                telegram_bridge._handle_message("tok", "agentapi", sessions, models, 99, "/cron run nightly")
+                self.assertIn("немедленный запуск", sent[-1])
+                telegram_bridge._handle_message("tok", "agentapi", sessions, models, 99, "/cron remove nightly")
+                self.assertIn("удалена", sent[-1])
+                self.assertTrue(os.path.isfile(sess_file))
 
 
 if __name__ == "__main__":

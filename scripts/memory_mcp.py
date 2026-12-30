@@ -12,11 +12,12 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import cron_store  # noqa: E402
 import memory_store  # noqa: E402
 import skill_store  # noqa: E402
 
 SERVER_NAME = "agy-hermes-kit-memory"
-SERVER_VERSION = "2.1.0"
+SERVER_VERSION = "2.2.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -352,6 +353,54 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "cron_manage",
+        "description": (
+            "Hermes-style dynamic cron job manager backed by cron_jobs.json and executed by "
+            "the one-time approved `hermes-cron-daemon` sidecar (via unmodified agentapi/agy). "
+            "Supports list, add, update, pause, resume, remove, and run_now. Supports CRON_TZ= "
+            "prefixes (UTC, UTC+6, IANA zones) and @hourly/@daily/@weekly/@monthly shorthands."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "add", "update", "pause", "resume", "remove", "run_now"],
+                    "description": "Cron job management action.",
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Lowercase slug identifier (optional on add, auto-derived from name).",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Human-readable routine name.",
+                },
+                "cron": {
+                    "type": "string",
+                    "description": "5-field POSIX cron expression (optional CRON_TZ= prefix or @daily/@hourly/etc.).",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Self-contained prompt to execute when the job fires (no secrets).",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model alias or ID override for this job.",
+                },
+                "notify_telegram_chat_id": {
+                    "type": "string",
+                    "description": "Optional numeric Telegram chat ID to deliver the job result.",
+                },
+                "enabled": {
+                    "type": "boolean",
+                    "description": "Optional enabled flag (defaults true on add).",
+                },
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -451,6 +500,17 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             stale_days=args.get("stale_days", 14),
             archive_days=args.get("archive_days", 30),
             dry_run=bool(args.get("dry_run", True)),
+        )
+    if name == "cron_manage":
+        return cron_store.manage_cron(
+            action=args.get("action", ""),
+            id=args.get("id", ""),
+            name=args.get("name", ""),
+            cron=args.get("cron", ""),
+            prompt=args.get("prompt", ""),
+            model=args.get("model"),
+            notify_telegram_chat_id=args.get("notify_telegram_chat_id"),
+            enabled=args.get("enabled"),
         )
     raise KeyError(f"Unknown tool: {name}")
 

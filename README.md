@@ -24,14 +24,13 @@ git clone https://github.com/MartellOnell/agy-hermes-kit.git ~/.gemini/config/pl
 2. **Lifecycle Hooks: Frozen Snapshot + Runtime Nudges (`hooks.json`)**
    - `hermes-memory-bootstrap` (`SessionStart` → `scripts/session_start_hook.py`): один раз на старте разговора инжектит замороженный снимок `USER PROFILE` и `MEMORY` со счётчиками `[X% — A/B chars]` для защиты prefix cache. Изменения посреди сессии сразу пишутся на диск и попадают в снимок следующей сессии.
    - `hermes-runtime-nudges` (`PreInvocation` / `Stop` → `scripts/runtime_nudge_hook.py`):
-     - **Memory flush nudge** — при росте длины сессии (по порогам `HERMES_MEMORY_NUDGE_STEPS`, по умолчанию 35 шагов, дебаунс по бакетам, только на `invocationNum == 0`) напоминает сохранить важные факты и уроки до сжатия контекста.
+     - **Memory flush nudge (steps + real context tokens)** — срабатывает по порогам шагов (`HERMES_MEMORY_NUDGE_STEPS`, по умолчанию 35) **и** реальному размеру контекста из хвоста транскрипта (`HERMES_MEMORY_NUDGE_TOKENS`, по умолчанию `100000` токенов по `input_tokens + cache_read_tokens`; дебаунс по бакетам, только на `invocationNum == 0`).
      - **Skill forge nudge** — после сложного многошагового хода (`HERMES_SKILL_NUDGE_TOOL_STEPS`, по умолчанию 12 вызовов инструментов) ставит в очередь напоминание проверить, стоит ли оформить решение как скилл через `skill_manage` (неинтрузивно на следующем `PreInvocation`, либо принудительный `continue` при `HERMES_STOP_FORCE_REVIEW=1`).
      - Отключается переменной `HERMES_DISABLE_NUDGES=1`.
 
-3. **Самообучающиеся скиллы (`skill_manage` в MCP)**
-   - Инструмент `skill_manage` (`scripts/skill_store.py`) в MCP-сервере `agy-hermes-kit-memory`: `list`, `read`, `create`, `patch`, `touch`, `archive`, `restore`, `sweep`, `delete`.
-   - По умолчанию хранит пользовательские скиллы в `~/.gemini/config/skills/` (или `<workspace>/.agents/skills/` при `scope="workspace"`), чтобы обновления плагина их не перезаписывали.
-   - Валидирует `kebab-case`-имена, YAML frontmatter (`name` + `description`), секреты и prompt-инъекции; отслеживает свежесть (`stale` ≥ 14 дней, `archive_candidate` ≥ 30 дней) с безопасной архивацией в `.archive/`.
+3. **Самообучающиеся скиллы (`skill_manage`) и динамический Cron (`cron_manage`) в MCP**
+   - **`skill_manage`** (`scripts/skill_store.py`) в MCP-сервере `agy-hermes-kit-memory`: `list`, `read`, `create`, `patch`, `touch`, `archive`, `restore`, `sweep`, `delete`. По умолчанию хранит пользовательские скиллы в `~/.gemini/config/skills/` (или `<workspace>/.agents/skills/` при `scope="workspace"`), валидирует `kebab-case`-имена, YAML frontmatter, секреты и prompt-инъекции; отслеживает свежесть (`stale` ≥ 14 дней, `archive_candidate` ≥ 30 дней) с архивацией в `.archive/`.
+   - **`cron_manage`** (`scripts/cron_store.py`) + **`scripts/cron_daemon.py`**: динамическое создание/обновление/пауза/возобновление/удаление/`run_now` cron-задач в `cron_jobs.json` (поддержка `CRON_TZ=UTC|UTC+6|IANA` и `@hourly/@daily/@weekly/@monthly`). Один раз одобряете sidecar `hermes-cron-daemon`, после чего агент и `/cron` в Telegram управляют задачами мгновенно.
 
 4. **Правила и навыки (Skills)**
    - `rules/AGENTS.md` — дисциплина работы с памятью (без сохранения секретов), цикл самообучения, делегирование субагентам.
@@ -46,16 +45,18 @@ git clone https://github.com/MartellOnell/agy-hermes-kit.git ~/.gemini/config/pl
    - `hermes-automator` — специалист по Telegram/Gmail-рутинам и расписаниям (можно выбирать и как основного агента).
 
 6. **Опциональный Telegram UI Bridge и установщик sidecar (`scripts/`)**
-   - Поддерживает **inbound debounce** (`TELEGRAM_DEBOUNCE_S`, по умолчанию `1.8`с), **подписи (`caption`)**, **контекст ответа (`reply_to_message`)**, скачивание **фото/документов/голосовых/аудио** (до 20 МБ), команды `/model`, `/new`, `/reset`, **неблокирующий `/stop`**, `/status`, ранний выход при `CANCELED` / `ERROR_MESSAGE` (с grace window для retry) и живой редактируемый статус прогресса (`TELEGRAM_PROGRESS_UPDATES`).
+   - Поддерживает **inbound debounce** (`TELEGRAM_DEBOUNCE_S`, по умолчанию `1.8`с), **подписи (`caption`)**, **контекст ответа (`reply_to_message`)**, скачивание **фото/документов/голосовых/аудио** (до 20 МБ, с подсказкой читать голосовые через нативный `read_file`), команды `/model`, `/new`, `/reset`, `/sessions`, `/switch`, `/retry`, `/cron`, **неблокирующий `/stop`**, `/status`, ранний выход при `CANCELED` / `ERROR_MESSAGE` (с grace window для retry) и живой редактируемый статус прогресса (`TELEGRAM_PROGRESS_UPDATES`).
    - Плагин специально **не** содержит встроенную папку `sidecars/`, чтобы он включался сразу без блокирующего окна ревью разрешений.
-   - Для установки Telegram-шлюза или cron-рутины в `~/.gemini/config/sidecars/<id>/` используйте `scripts/install_sidecar.py`:
+   - Для установки Telegram-шлюза, динамического `hermes-cron-daemon` или одиночной cron-рутины в `~/.gemini/config/sidecars/<id>/` используйте `scripts/install_sidecar.py`:
 
 ```bash
-# Предпросмотр конфига Telegram-моста
+# Предпросмотр конфига Telegram-моста и cron-демона
 python3 ~/.gemini/config/plugins/agy-hermes-kit/scripts/install_sidecar.py telegram --dry-run
+python3 ~/.gemini/config/plugins/agy-hermes-kit/scripts/install_sidecar.py cron-daemon --dry-run
 
-# Установка standalone global sidecar для Telegram UI-моста
+# Установка standalone global sidecars
 python3 ~/.gemini/config/plugins/agy-hermes-kit/scripts/install_sidecar.py telegram
+python3 ~/.gemini/config/plugins/agy-hermes-kit/scripts/install_sidecar.py cron-daemon
 
 # Установка cron-рутины (пример: утренняя сводка в 09:00)
 python3 ~/.gemini/config/plugins/agy-hermes-kit/scripts/install_sidecar.py routine \

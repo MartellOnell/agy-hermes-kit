@@ -8,7 +8,7 @@ You have the **Hermes Kit** plugin enabled (Hermes-style two-tier memory: bounde
   - Save durable user preferences/profile facts into `target="user"`, and environment facts, conventions, and lessons into `target="memory"` proactively.
   - Keep entries crisp and consolidated. When near the character cap, replace or merge stale entries instead of letting it overflow.
   - The `SessionStart` hook injects a **frozen snapshot** to protect prompt prefix caching; mid-session edits save immediately to disk and appear in the next conversation.
-  - A `PreInvocation` runtime nudge hook (`scripts/runtime_nudge_hook.py`) periodically reminds you at step-count thresholds to flush durable facts/lessons into memory before compaction (disable with `HERMES_DISABLE_NUDGES=1`).
+  - A `PreInvocation` runtime nudge hook (`scripts/runtime_nudge_hook.py`) reminds you at step-count thresholds (`HERMES_MEMORY_NUDGE_STEPS`, default 35) AND real context token thresholds (`HERMES_MEMORY_NUDGE_TOKENS`, default 100k via `input_tokens + cache_read_tokens`) to flush durable facts/lessons into memory before compaction (disable with `HERMES_DISABLE_NUDGES=1`).
 - **Tier 2 — Full-history FTS5 session recall (`session_search`):**
   - When the user references earlier chats or prior work ("как мы делали раньше", "мы это обсуждали"), call `session_search(query)` to search all local transcripts via SQLite FTS5 with BM25-ranked anchored conversation windows.
 - **Structured overflow archive (`memory_save` / `memory_update` / `memory_search`):**
@@ -28,3 +28,4 @@ You have the **Hermes Kit** plugin enabled (Hermes-style two-tier memory: bounde
 
 ## 4. Automations & Messaging
 - Stay 100% within Antigravity's native interfaces (`builtin: "schedule"`, `agentapi`, or unmodified `agy -p --sandbox`) via **`hermes-routines`** and **`telegram-gateway`**.
+- Use **`cron_manage`** (`list`, `add`, `update`, `pause`, `resume`, `remove`, `run_now`) to manage dynamic recurring jobs executed by the one-time approved `hermes-cron-daemon` sidecar.

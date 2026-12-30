@@ -32,6 +32,9 @@ DEFAULT_STATE_FILE = os.path.expanduser(
 MAX_STATE_ENTRIES = 200
 DEFAULT_MEMORY_NUDGE_STEPS = 35
 MIN_MEMORY_NUDGE_STEPS = 5
+DEFAULT_MEMORY_NUDGE_TOKENS = 100_000
+MIN_MEMORY_NUDGE_TOKENS = 10_000
+TAIL_READ_BYTES = 131_072
 DEFAULT_SKILL_NUDGE_TOOL_STEPS = 12
 MIN_SKILL_NUDGE_TOOL_STEPS = 3
 
@@ -171,6 +174,60 @@ def _analyze_last_turn(transcript_path: str) -> tuple[int, int, bool]:
     return last_user_step, tool_steps, already_forged
 
 
+def _token_bucket_size() -> int:
+    raw = os.environ.get("HERMES_MEMORY_NUDGE_TOKENS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return DEFAULT_MEMORY_NUDGE_TOKENS
+        if val <= 0:
+            return 0
+        return max(MIN_MEMORY_NUDGE_TOKENS, val)
+    return DEFAULT_MEMORY_NUDGE_TOKENS
+
+
+def _read_latest_context_tokens(transcript_path: str) -> tuple[int, int, int]:
+    """Return (context_tokens, input_tokens, cache_read_tokens) from transcript tail."""
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return 0, 0, 0
+    try:
+        file_size = os.path.getsize(transcript_path)
+        if file_size <= 0:
+            return 0, 0, 0
+        with open(transcript_path, "rb") as fh:
+            offset = max(0, file_size - TAIL_READ_BYTES)
+            fh.seek(offset)
+            chunk = fh.read()
+        lines = chunk.decode("utf-8", errors="replace").splitlines()
+        if offset > 0 and lines:
+            lines = lines[1:]
+        for line in reversed(lines):
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                entry = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("type") != "PLANNER_RESPONSE":
+                continue
+            if "input_tokens" not in entry and "cache_read_tokens" not in entry:
+                continue
+            inp = entry.get("input_tokens")
+            cache = entry.get("cache_read_tokens")
+            in_tok = int(inp) if isinstance(inp, (int, float)) and not isinstance(inp, bool) else 0
+            cache_tok = int(cache) if isinstance(cache, (int, float)) and not isinstance(cache, bool) else 0
+            total = max(0, in_tok) + max(0, cache_tok)
+            if total > 0:
+                return total, max(0, in_tok), max(0, cache_tok)
+    except Exception:
+        return 0, 0, 0
+    return 0, 0, 0
+
+
 def _handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     invocation_num = payload.get("invocationNum")
     if invocation_num is None:
@@ -191,7 +248,7 @@ def _handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     notes: list[str] = []
     dirty = False
 
-    # 1. Periodic / pre-compression memory flush nudge
+    # 1. Periodic / pre-compression memory flush nudge (steps OR real context tokens)
     try:
         initial_steps = int(payload.get("initialNumSteps") or 0)
     except (TypeError, ValueError):
@@ -199,10 +256,22 @@ def _handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     step_bucket_size = _int_env(
         "HERMES_MEMORY_NUDGE_STEPS", DEFAULT_MEMORY_NUDGE_STEPS, MIN_MEMORY_NUDGE_STEPS
     )
-    bucket = initial_steps // step_bucket_size if step_bucket_size > 0 else 0
-    last_bucket = int(conv_state.get("last_memory_bucket") or 0)
-    if bucket >= 1 and bucket > last_bucket:
-        conv_state["last_memory_bucket"] = bucket
+    step_bucket = initial_steps // step_bucket_size if step_bucket_size > 0 else 0
+    last_step_bucket = int(conv_state.get("last_memory_bucket") or 0)
+    step_triggered = step_bucket >= 1 and step_bucket > last_step_bucket
+
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    context_tokens, _, _ = _read_latest_context_tokens(transcript_path)
+    tok_bucket_size = _token_bucket_size()
+    token_bucket = (
+        context_tokens // tok_bucket_size if (tok_bucket_size > 0 and context_tokens > 0) else 0
+    )
+    last_token_bucket = int(conv_state.get("last_token_bucket") or 0)
+    token_triggered = token_bucket >= 1 and token_bucket > last_token_bucket
+
+    if step_triggered or token_triggered:
+        conv_state["last_memory_bucket"] = max(last_step_bucket, step_bucket)
+        conv_state["last_token_bucket"] = max(last_token_bucket, token_bucket)
         dirty = True
         mem_usage = ""
         try:
@@ -214,8 +283,11 @@ def _handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
             )
         except Exception:
             pass
+        trigger_parts = [f"step {initial_steps}"]
+        if context_tokens > 0:
+            trigger_parts.append(f"~{max(1, context_tokens // 1000)}k context tokens")
         notes.append(
-            f"Memory flush check at step {initial_steps}{mem_usage}: "
+            f"Memory flush check at {', '.join(trigger_parts)}{mem_usage}: "
             "before context compaction or wrapping up, save any new durable user preferences, "
             "environment conventions, key decisions, or pitfalls via `memory(action=\"add\"|\"replace\", ...)` "
             "(or `memory_save(...)` for overflow notes). Never save secrets. Skip silently if nothing durable emerged."

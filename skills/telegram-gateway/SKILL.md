@@ -20,6 +20,9 @@ description: >-
   - `/start`, `/help` — show usage.
   - `/model [name]` — show or switch the model for this chat (default: `gemini-helium-high`; aliases: `helium`, `helium-med`, `helium-low`, `neon`, `hydrogen`, `flash`, `pro`, or any exact model ID).
   - `/new`, `/reset` — reset the mapped Antigravity conversation ID for that chat (next message starts a fresh conversation).
+  - `/sessions`, `/switch <idx|conv_id>` — list recent conversations for this chat and switch the active conversation by 1-based index or ID/prefix.
+  - `/retry` — re-execute the last prompt sent in this chat.
+  - `/cron [list | pause <id> | resume <id> | run <id> | remove <id>]` — inspect and control dynamic jobs managed by `cron_manage` / `hermes-cron-daemon`.
   - `/stop` — non-blocking stop: cancels any buffered debounce messages, aborts waiting on `transcript_full.jsonl`, or terminates a running `agy` subprocess immediately.
   - `/status` — display active backend (`agentapi` or `agy`), active model, mapped conversation ID, debounce window, progress update flag, and whether a task is currently running.
 
@@ -28,7 +31,7 @@ description: >-
 - **Inbound debounce**: rapid consecutive non-command messages are coalesced into a single prompt.
   - `TELEGRAM_DEBOUNCE_S` (default `1.8`, set `0` to disable)
   - `TELEGRAM_MAX_DEBOUNCE_S` (default `8.0`)
-- **Rich message inputs**: supports `caption`, `reply_to_message` quote context, and downloads `photo` (largest size), `document`, `voice`, and `audio` attachments (up to 20 MB) into `<data_dir>/telegram_media/`.
+- **Rich message inputs**: supports `caption`, `reply_to_message` quote context, and downloads `photo` (largest size), `document`, `voice`, and `audio` attachments (up to 20 MB) into `<data_dir>/telegram_media/`. Downloaded `voice`/`audio` attachments include a hint to transcribe/listen via native `read_file`.
 - **Early error/cancel exit**: detects `CANCELED` and `ERROR_MESSAGE` / `status == "ERROR"` entries in `transcript_full.jsonl` with a short grace window (3s for terminal errors, 15s for retryable attempts) and resets cleanly if a newer recovery step appears.
 - **Live progress status message**: during multi-tool runs, posts a single temporary message (`⏳ Выполняю задачу...`) updated via `editMessageText` and deleted automatically when the final answer arrives.
   - `TELEGRAM_PROGRESS_UPDATES` (default `1`, set `0` to disable)

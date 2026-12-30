@@ -29,6 +29,12 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Optional
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import cron_store  # noqa: E402
+
 DEFAULT_SESSION_FILE = os.path.expanduser(
     "~/.gemini/config/plugin-data/agy-hermes-kit/telegram_sessions.json"
 )
@@ -60,7 +66,20 @@ DEFAULT_ERROR_GRACE_S = 3.0
 DEFAULT_RETRY_ERROR_GRACE_S = 15.0
 DEFAULT_PROGRESS_DELAY_S = 6.0
 DEFAULT_PROGRESS_EDIT_INTERVAL_S = 5.0
-SLASH_COMMANDS = ("/start", "/help", "/model", "/new", "/reset", "/stop", "/status")
+MAX_SESSION_HISTORY = 20
+SLASH_COMMANDS = (
+    "/start",
+    "/help",
+    "/model",
+    "/new",
+    "/reset",
+    "/stop",
+    "/status",
+    "/sessions",
+    "/switch",
+    "/retry",
+    "/cron",
+)
 
 _SESSIONS_LOCK = threading.Lock()
 _CHAT_LOCKS_GUARD = threading.Lock()
@@ -130,6 +149,10 @@ def _session_file_path() -> str:
 
 def _models_file_path() -> str:
     return os.path.join(os.path.dirname(_session_file_path()), "telegram_models.json")
+
+
+def _history_file_path() -> str:
+    return os.path.join(os.path.dirname(_session_file_path()), "telegram_session_history.json")
 
 
 def _media_dir_path() -> str:
@@ -331,6 +354,88 @@ def _save_models(models: dict[str, str]) -> None:
         with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(models, fh, indent=2, ensure_ascii=False)
         os.replace(tmp_path, path)
+
+
+def _load_history() -> dict[str, dict[str, Any]]:
+    with _SESSIONS_LOCK:
+        path = _history_file_path()
+        if not os.path.exists(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+                if isinstance(data, dict):
+                    return {
+                        str(k): v
+                        for k, v in data.items()
+                        if isinstance(v, dict)
+                    }
+        except Exception as exc:
+            _log(f"Failed to load history file {path}: {exc}")
+        return {}
+
+
+def _save_history(history: dict[str, dict[str, Any]]) -> None:
+    with _SESSIONS_LOCK:
+        path = _history_file_path()
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(history, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, path)
+
+
+def _record_chat_prompt(chat_id: int, prompt: str) -> None:
+    key = str(chat_id)
+    history = _load_history()
+    entry = history.get(key) or {"sessions": [], "last_prompt": ""}
+    entry["last_prompt"] = (prompt or "").strip()
+    history[key] = entry
+    _save_history(history)
+
+
+def _record_session_entry(chat_id: int, conv_id: str, preview: str = "") -> None:
+    if not conv_id:
+        return
+    key = str(chat_id)
+    now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    clean_preview = re.sub(r"\s+", " ", (preview or "").strip())[:80]
+    history = _load_history()
+    entry = history.get(key) or {"sessions": [], "last_prompt": ""}
+    items = entry.get("sessions")
+    if not isinstance(items, list):
+        items = []
+    existing = next((s for s in items if isinstance(s, dict) and s.get("conv_id") == conv_id), None)
+    if existing is not None:
+        existing["last_used_at"] = now_str
+        if clean_preview and not existing.get("preview"):
+            existing["preview"] = clean_preview
+        items = [existing] + [s for s in items if s is not existing]
+    else:
+        items.insert(
+            0,
+            {
+                "conv_id": conv_id,
+                "created_at": now_str,
+                "last_used_at": now_str,
+                "preview": clean_preview,
+            },
+        )
+    entry["sessions"] = items[:MAX_SESSION_HISTORY]
+    history[key] = entry
+    _save_history(history)
+
+
+def _get_chat_history_entry(chat_id: int) -> dict[str, Any]:
+    history = _load_history()
+    entry = history.get(str(chat_id))
+    if not isinstance(entry, dict):
+        return {"sessions": [], "last_prompt": ""}
+    if not isinstance(entry.get("sessions"), list):
+        entry["sessions"] = []
+    return entry
 
 
 def _tg_api(
@@ -605,7 +710,12 @@ def _extract_incoming_message(
                 preferred_name=spec["name"],
             )
             if local_path:
-                sections.append(f"[Вложение ({spec['kind']}): {local_path}{meta_str}]")
+                audio_hint = (
+                    " (можно расшифровать/прослушать через read_file)"
+                    if spec["kind"] in ("voice", "audio")
+                    else ""
+                )
+                sections.append(f"[Вложение ({spec['kind']}): {local_path}{meta_str}{audio_hint}]")
             else:
                 sections.append(
                     f"[Вложение ({spec['kind']}): не удалось скачать ({err or 'ошибка'}){meta_str}]"
@@ -1054,6 +1164,127 @@ def _handle_stop_command(
         _send_tg_message(token, chat_id, "Сейчас нет активной выполняемой задачи.")
 
 
+def _handle_sessions_command(
+    token: str,
+    chat_id: int,
+    sessions: dict[str, str],
+    arg: str,
+) -> None:
+    key = str(chat_id)
+    entry = _get_chat_history_entry(chat_id)
+    hist_list: list[dict[str, Any]] = [s for s in entry["sessions"] if isinstance(s, dict)]
+    with _SESSIONS_LOCK:
+        active_conv = sessions.get(key) or ""
+
+    # Ensure active session is always visible in the list
+    if active_conv and not any(s.get("conv_id") == active_conv for s in hist_list):
+        hist_list.insert(0, {"conv_id": active_conv, "preview": "(активная сессия)"})
+
+    target = (arg or "").strip()
+    if not target:
+        if not hist_list:
+            _send_tg_message(token, chat_id, "История сессий для этого чата пока пуста.")
+            return
+        lines = ["Сессии Antigravity (используй /switch <номер|ID>):"]
+        for i, item in enumerate(hist_list[:10], start=1):
+            cid = str(item.get("conv_id") or "")
+            mark = "*" if cid == active_conv else " "
+            short_id = cid[:8] + ("…" if len(cid) > 8 else "")
+            preview = str(item.get("preview") or "").strip()
+            suffix = f" — {preview}" if preview else ""
+            lines.append(f"{i}. [{mark}] {short_id}{suffix}")
+        _send_tg_message(token, chat_id, "\n".join(lines))
+        return
+
+    chosen = ""
+    if target.isdigit():
+        idx = int(target) - 1
+        if 0 <= idx < len(hist_list):
+            chosen = str(hist_list[idx].get("conv_id") or "")
+    else:
+        exact = next((str(s.get("conv_id")) for s in hist_list if s.get("conv_id") == target), "")
+        if exact:
+            chosen = exact
+        else:
+            prefix_matches = [
+                str(s.get("conv_id"))
+                for s in hist_list
+                if str(s.get("conv_id") or "").startswith(target)
+            ]
+            if len(prefix_matches) == 1:
+                chosen = prefix_matches[0]
+            elif len(target) >= 8:
+                chosen = target
+
+    if not chosen:
+        _send_tg_message(
+            token,
+            chat_id,
+            f"Не удалось найти сессию по значению: {target}. Вызови /sessions чтобы увидеть список.",
+        )
+        return
+
+    with _SESSIONS_LOCK:
+        sessions[key] = chosen
+    _save_sessions(sessions)
+    _record_session_entry(chat_id, chosen)
+    _send_tg_message(token, chat_id, f"Активная сессия переключена на: {chosen}")
+
+
+def _handle_cron_command(token: str, chat_id: int, arg: str) -> None:
+    parts = (arg or "").strip().split()
+    sub = parts[0].lower() if parts else "list"
+    try:
+        if sub == "list":
+            res = cron_store.manage_cron("list")
+            jobs = res["jobs"]
+            if not jobs:
+                _send_tg_message(
+                    token,
+                    chat_id,
+                    "Cron-задач пока нет. Создай задачу через агент (`cron_manage`).",
+                )
+                return
+            lines = [f"Cron-задачи ({res['enabled_count']}/{res['count']} активно):"]
+            for j in jobs:
+                state = "ON" if j.get("enabled", True) else "PAUSED"
+                nxt = str(j.get("next_run_at") or "-")
+                last = str(j.get("last_status") or "-")
+                lines.append(
+                    f"- {j['id']} [{state}] `{j['cron']}`\n  next: {nxt} | last: {last}"
+                )
+            _send_tg_message(token, chat_id, "\n".join(lines))
+            return
+
+        if sub in ("pause", "resume", "remove", "run"):
+            if len(parts) < 2:
+                _send_tg_message(token, chat_id, f"Использование: /cron {sub} <job_id>")
+                return
+            action = "run_now" if sub == "run" else sub
+            job_id = parts[1]
+            res = cron_store.manage_cron(action, id=job_id)
+            if action == "remove":
+                _send_tg_message(token, chat_id, f"Задача '{job_id}' удалена.")
+            elif action == "run_now":
+                _send_tg_message(
+                    token,
+                    chat_id,
+                    f"Задача '{job_id}' поставлена в очередь на немедленный запуск.",
+                )
+            else:
+                st = "возобновлена" if action == "resume" else "поставлена на паузу"
+                _send_tg_message(token, chat_id, f"Задача '{res['job']['id']}' {st}.")
+            return
+
+        _send_tg_message(
+            token,
+            chat_id,
+            "Использование: /cron [list | pause <id> | resume <id> | run <id> | remove <id>]",
+        )
+    except Exception as exc:
+        _send_tg_message(token, chat_id, f"Ошибка /cron: {exc}")
+
+
 def _handle_message(
     token: str,
     backend: str,
@@ -1081,6 +1312,9 @@ def _handle_message(
                 "Команды:\n"
                 "/model [name] — посмотреть или сменить модель (helium, helium-med, neon, hydrogen, pro или ID)\n"
                 "/new, /reset — начать новый разговор Antigravity\n"
+                "/sessions, /switch <номер|ID> — список и переключение сессий чата\n"
+                "/retry — повторить последний запрос\n"
+                "/cron [list|pause|resume|run|remove] — управление динамическими cron-задачами\n"
                 "/stop — остановить текущее ожидание/задачу и очистить буфер debounce\n"
                 "/status — показать backend, модель, ID разговора, debounce и статус задачи\n"
                 "/help — эта справка\n\n"
@@ -1125,6 +1359,18 @@ def _handle_message(
             )
             return
 
+        if stripped == "/sessions" or stripped.startswith("/sessions "):
+            _handle_sessions_command(token, chat_id, sessions, stripped[len("/sessions"):].strip())
+            return
+
+        if stripped == "/switch" or stripped.startswith("/switch "):
+            _handle_sessions_command(token, chat_id, sessions, stripped[len("/switch"):].strip())
+            return
+
+        if stripped == "/cron" or stripped.startswith("/cron "):
+            _handle_cron_command(token, chat_id, stripped[len("/cron"):].strip())
+            return
+
         if stripped == "/status":
             with _SESSIONS_LOCK:
                 conv = sessions.get(key) or "(не создан)"
@@ -1143,6 +1389,16 @@ def _handle_message(
             )
             return
 
+        prompt_to_send = stripped
+        if stripped == "/retry":
+            last_prompt = str(_get_chat_history_entry(chat_id).get("last_prompt") or "").strip()
+            if not last_prompt:
+                _send_tg_message(token, chat_id, "Нет предыдущего запроса для повтора.")
+                return
+            prompt_to_send = last_prompt
+        else:
+            _record_chat_prompt(chat_id, prompt_to_send)
+
         with _SESSIONS_LOCK:
             conv_id = sessions.get(key)
             active_model = models.get(key) or default_model
@@ -1153,7 +1409,7 @@ def _handle_message(
                 reply, new_conv_id = _run_agentapi(
                     token=token,
                     chat_id=chat_id,
-                    user_text=stripped,
+                    user_text=prompt_to_send,
                     conv_id=conv_id,
                     sessions=sessions,
                     model=active_model,
@@ -1162,7 +1418,7 @@ def _handle_message(
                 )
             elif backend == "agy":
                 reply, new_conv_id = _run_agy_cli(
-                    stripped,
+                    prompt_to_send,
                     conv_id,
                     model=active_model,
                     cancel_event=run_entry["cancel_event"],
@@ -1184,6 +1440,8 @@ def _handle_message(
             with _SESSIONS_LOCK:
                 sessions[key] = new_conv_id
             _save_sessions(sessions)
+        if new_conv_id:
+            _record_session_entry(chat_id, new_conv_id, preview=prompt_to_send)
 
         _send_tg_message(token, chat_id, reply)
 
