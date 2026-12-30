@@ -1,0 +1,11 @@
+{
+  "hermes-memory-bootstrap": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/session_start_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

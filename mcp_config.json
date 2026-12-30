@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "hermes-kit-memory": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/memory_mcp.py"
+      ]
+    }
+  }
+}

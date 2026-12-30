@@ -1,0 +1,25 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "hermes-kit",
+  "displayName": "Hermes Kit",
+  "version": "1.0.0",
+  "author": "MartellOnell",
+  "homepage": "https://github.com/MartellOnell/hermes-kit",
+  "repository": "https://github.com/MartellOnell/hermes-kit",
+  "description": "Persistent SQLite FTS5 memory, cross-session recall, self-improving skill forge, scheduled routines, parallel specialist subagents, and Telegram UI bridge for Antigravity.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Запомни мой профиль и ключевые предпочтения в памяти Hermes Kit",
+    "Найди в памяти и прошлых диалогах всё по текущей задаче",
+    "Настрой регулярную автоматизацию с отчётом в Telegram"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "memory",
+    "fts5",
+    "skills",
+    "automation",
+    "telegram",
+    "subagents"
+  ]
+}

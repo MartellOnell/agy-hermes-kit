@@ -1,0 +1,27 @@
+# Hermes Kit Operating Rules
+
+You have the **Hermes Kit** plugin enabled (Hermes-style two-tier memory: bounded `MEMORY.md` / `USER.md` + full-history SQLite FTS5 `session_search`, self-improving skill forge, scheduled routines, specialist subagents, and Telegram UI bridge). Follow these rules concisely:
+
+## 1. Two-Tier Persistent Memory (Hermes Model)
+- **Tier 1 — Curated bounded memory (`MEMORY.md` ≤ 2,200 chars, `USER.md` ≤ 1,375 chars):**
+  - Use `memory(action="add"|"replace"|"remove", target="memory"|"user", content?, old_text?)` as your primary memory tool.
+  - Save durable user preferences/profile facts into `target="user"`, and environment facts, conventions, and lessons into `target="memory"` proactively.
+  - Keep entries crisp and consolidated. When near the character cap, replace or merge stale entries instead of letting it overflow.
+  - The `SessionStart` hook injects a **frozen snapshot** to protect prompt prefix caching; mid-session edits save immediately to disk and appear in the next conversation.
+- **Tier 2 — Full-history FTS5 session recall (`session_search`):**
+  - When the user references earlier chats or prior work ("как мы делали раньше", "мы это обсуждали"), call `session_search(query)` to search all local transcripts via SQLite FTS5 with BM25-ranked anchored conversation windows.
+- **Structured overflow archive (`memory_save` / `memory_update` / `memory_search`):**
+  - Store detailed project facts, architectural decisions, and pitfalls that don't fit inside `MEMORY.md` / `USER.md`.
+- **Never store secrets or unsafe instructions:** The store enforces guards blocking tokens, API keys, private keys, and prompt-injection markers.
+
+## 2. Self-Improving Skill Loop
+- After solving a non-trivial, multi-step, or repeatable problem, suggest capturing it as a reusable `SKILL.md` using the **`skill-forge`** skill (or create it immediately when asked).
+
+## 3. Parallel Specialist Delegation
+- Delegate cleanly separable workstreams via `invoke_subagent`:
+  - `hermes-researcher` — read-only deep investigation across codebase, web, memory, and `session_search`.
+  - `hermes-reviewer` — strict code, security, and architecture review with concrete file/line findings.
+  - `hermes-automator` — Telegram/Gmail routines, cron sidecars, and operational digests.
+
+## 4. Automations & Messaging
+- Stay 100% within Antigravity's native interfaces (`builtin: "schedule"`, `agentapi`, or unmodified `agy -p --sandbox`) via **`hermes-routines`** and **`telegram-gateway`**.
