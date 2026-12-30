@@ -5,7 +5,7 @@
 ## Установка
 
 ```bash
-git clone https://github.com/MartellOnell/hermes-kit.git ~/.gemini/config/plugins/hermes-kit
+git clone https://github.com/MartellOnell/agy-hermes-kit.git ~/.gemini/config/plugins/hermes-kit
 ```
 
 Для локальной разработки можно синхронизировать репозиторий в каталог плагина командой `./scripts/deploy_local.sh`.

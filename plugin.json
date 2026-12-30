@@ -4,8 +4,8 @@
   "displayName": "Hermes Kit",
   "version": "1.0.0",
   "author": "MartellOnell",
-  "homepage": "https://github.com/MartellOnell/hermes-kit",
-  "repository": "https://github.com/MartellOnell/hermes-kit",
+  "homepage": "https://github.com/MartellOnell/agy-hermes-kit",
+  "repository": "https://github.com/MartellOnell/agy-hermes-kit",
   "description": "Persistent SQLite FTS5 memory, cross-session recall, self-improving skill forge, scheduled routines, parallel specialist subagents, and Telegram UI bridge for Antigravity.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
