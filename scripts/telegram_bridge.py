@@ -20,7 +20,7 @@ import urllib.request
 from typing import Any, Optional
 
 DEFAULT_SESSION_FILE = os.path.expanduser(
-    "~/.gemini/config/plugin-data/hermes-kit/telegram_sessions.json"
+    "~/.gemini/config/plugin-data/agy-hermes-kit/telegram_sessions.json"
 )
 DEFAULT_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity/brain")
 DEFAULT_MODEL = "gemini-helium-high"

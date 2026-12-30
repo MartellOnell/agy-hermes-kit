@@ -26,10 +26,10 @@ import sqlite3
 from typing import Any, Optional
 
 DEFAULT_DB_PATH = os.path.expanduser(
-    "~/.gemini/config/plugin-data/hermes-kit/memory.db"
+    "~/.gemini/config/plugin-data/agy-hermes-kit/memory.db"
 )
 DEFAULT_MEMORIES_DIR = os.path.expanduser(
-    "~/.gemini/config/plugin-data/hermes-kit/memories"
+    "~/.gemini/config/plugin-data/agy-hermes-kit/memories"
 )
 DEFAULT_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity/brain")
 

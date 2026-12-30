@@ -92,7 +92,7 @@ def cmd_telegram(args: argparse.Namespace) -> int:
         ],
         "agent_permissions": {
             "access_grants": [
-                "mcp(hermes-kit-memory/*)",
+                "mcp(agy-hermes-kit-memory/*)",
             ]
         },
     }

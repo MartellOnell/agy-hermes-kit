@@ -14,13 +14,13 @@ Turn battle-tested solutions into concise, discoverable Antigravity skills so fu
 ## Where to Save the New Skill
 
 - **Project-specific workflow** (tied to a repo): `<workspace>/.agents/skills/<skill-name>/SKILL.md`
-- **Personal / global reusable workflow**: `~/.gemini/config/plugins/hermes-kit/skills/<skill-name>/SKILL.md` (bundled cleanly with Hermes Kit) or `~/.gemini/config/skills/<skill-name>/SKILL.md` if standalone.
+- **Personal / global reusable workflow**: `~/.gemini/config/plugins/agy-hermes-kit/skills/<skill-name>/SKILL.md` (bundled cleanly with Hermes Kit) or `~/.gemini/config/skills/<skill-name>/SKILL.md` if standalone.
 
 Use lowercase `kebab-case` for `<skill-name>`.
 
 ## Steps
 
-1. **Check for duplicates first**: Check existing skills in `~/.gemini/config/plugins/hermes-kit/skills/` and workspace `.agents/skills/`. Extend an existing skill instead of creating a near-duplicate.
+1. **Check for duplicates first**: Check existing skills in `~/.gemini/config/plugins/agy-hermes-kit/skills/` and workspace `.agents/skills/`. Extend an existing skill instead of creating a near-duplicate.
 2. **Extract only the durable signal**:
    - Exact trigger conditions (when should the agent load this skill?).
    - Verified commands, flags, file paths, or API shapes.

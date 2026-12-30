@@ -27,27 +27,27 @@ description: >-
 2. **Find your numeric Telegram user ID** (e.g., via `@userinfobot` or from `telegram` MCP `telegram-get-profile`).
 3. **Preview the sidecar config**:
    ```bash
-   python3 ~/.gemini/config/plugins/hermes-kit/scripts/install_sidecar.py telegram --dry-run
+   python3 ~/.gemini/config/plugins/agy-hermes-kit/scripts/install_sidecar.py telegram --dry-run
    ```
 4. **Install the global sidecar**:
    ```bash
-   python3 ~/.gemini/config/plugins/hermes-kit/scripts/install_sidecar.py telegram
+   python3 ~/.gemini/config/plugins/agy-hermes-kit/scripts/install_sidecar.py telegram
    ```
    This writes `~/.gemini/config/sidecars/hermes-telegram-bridge/sidecar.json` without touching `config.json` or any existing sidecar.
 5. **Enable in Antigravity App**:
    - Open the **Automations** tab.
    - Click to enable **Hermes Telegram Bridge**.
    - Enter `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_IDS` in the setup dialog.
-   - Review the declared `agent_permissions` (`mcp(hermes-kit-memory/*)`) and confirm.
+   - Review the declared `agent_permissions` (`mcp(agy-hermes-kit-memory/*)`) and confirm.
 
 ## Diagnostics
 
 - Fail-closed config check (safe to run without starting polling):
   ```bash
-  python3 ~/.gemini/config/plugins/hermes-kit/scripts/telegram_bridge.py --check
+  python3 ~/.gemini/config/plugins/agy-hermes-kit/scripts/telegram_bridge.py --check
   ```
 - Logs in Antigravity App live under `~/.gemini/antigravity/sidecar_data/hermes-telegram-bridge/logs/`.
-- Session mappings are stored in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/telegram_sessions.json` (fallback `~/.gemini/config/plugin-data/hermes-kit/telegram_sessions.json`).
+- Session mappings are stored in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/telegram_sessions.json` (fallback `~/.gemini/config/plugin-data/agy-hermes-kit/telegram_sessions.json`).
 
 ## How `agentapi` Replies Work
 

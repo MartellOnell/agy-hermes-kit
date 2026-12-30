@@ -14,7 +14,7 @@ if _SCRIPT_DIR not in sys.path:
 
 import memory_store  # noqa: E402
 
-SERVER_NAME = "hermes-kit-memory"
+SERVER_NAME = "agy-hermes-kit-memory"
 SERVER_VERSION = "2.0.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 

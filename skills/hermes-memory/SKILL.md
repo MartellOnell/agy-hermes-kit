@@ -10,7 +10,7 @@ description: >-
 
 # Hermes Memory Runbook
 
-Hermes Kit mirrors Hermes Agent's exact two-tier memory architecture, stored locally at `~/.gemini/config/plugin-data/hermes-kit/`:
+Hermes Kit mirrors Hermes Agent's exact two-tier memory architecture, stored locally at `~/.gemini/config/plugin-data/agy-hermes-kit/`:
 
 - **Tier 1 (Curated bounded Markdown):**
   - `memories/USER.md` (limit **1,375 chars**) — user profile, preferences, communication style.
