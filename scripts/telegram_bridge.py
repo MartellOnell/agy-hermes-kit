@@ -4,12 +4,22 @@
 Acts strictly as a third-party UI wrapper over `agentapi` (Antigravity App
 sidecar) or `agy -p --output-format json --sandbox` (CLI). Does NOT extract
 OAuth tokens and does NOT expose an OpenAI-compatible proxy API.
+
+Features:
+  - strict numeric user allowlist (`TELEGRAM_ALLOWED_USER_IDS`)
+  - inbound message debounce (`TELEGRAM_DEBOUNCE_S`, default 1.8s)
+  - `caption`, `reply_to_message`, and photo/document/voice/audio downloads
+  - non-blocking `/stop` (cancels pending debounce, polling wait, or `agy` proc)
+  - `/new` / `/reset`, `/model`, `/status`, `/help`
+  - early exit on transcript `CANCELED` / `ERROR_MESSAGE` with retry grace window
+  - live editable progress status message (`TELEGRAM_PROGRESS_UPDATES`)
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 DEFAULT_SESSION_FILE = os.path.expanduser(
     "~/.gemini/config/plugin-data/agy-hermes-kit/telegram_sessions.json"
@@ -38,19 +48,51 @@ MODEL_ALIASES: dict[str, str] = {
     "pro": "pro",
 }
 MAX_TG_MESSAGE_LEN = 4000
+MAX_MEDIA_BYTES = 20 * 1024 * 1024
+MAX_REPLY_QUOTE_CHARS = 500
 POLL_TIMEOUT_S = 25
 DEFAULT_REPLY_TIMEOUT_S = 300
 TRANSCRIPT_POLL_INTERVAL_S = 1.5
 TYPING_INTERVAL_S = 4.5
+DEFAULT_DEBOUNCE_S = 1.8
+DEFAULT_MAX_DEBOUNCE_S = 8.0
+DEFAULT_ERROR_GRACE_S = 3.0
+DEFAULT_RETRY_ERROR_GRACE_S = 15.0
+DEFAULT_PROGRESS_DELAY_S = 6.0
+DEFAULT_PROGRESS_EDIT_INTERVAL_S = 5.0
+SLASH_COMMANDS = ("/start", "/help", "/model", "/new", "/reset", "/stop", "/status")
 
 _SESSIONS_LOCK = threading.Lock()
 _CHAT_LOCKS_GUARD = threading.Lock()
 _CHAT_LOCKS: dict[int, threading.Lock] = {}
+_ACTIVE_RUNS_LOCK = threading.Lock()
+_ACTIVE_RUNS: dict[int, dict[str, Any]] = {}
 
 
 def _log(msg: str) -> None:
     sys.stderr.write(f"[hermes-telegram-bridge] {msg}\n")
     sys.stderr.flush()
+
+
+def _is_falsy(val: str) -> bool:
+    return (val or "").strip().lower() in ("0", "false", "no", "off")
+
+
+def _float_env(name: str, default: float, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name, "").strip()
+    if raw:
+        try:
+            return max(minimum, float(raw))
+        except ValueError:
+            pass
+    return default
+
+
+def _redact_token(text: str, token: str) -> str:
+    clean = str(text or "")
+    if token:
+        clean = clean.replace(token, "<REDACTED>")
+    return clean
 
 
 def _parse_allowed_ids(raw: str) -> set[int]:
@@ -90,6 +132,10 @@ def _models_file_path() -> str:
     return os.path.join(os.path.dirname(_session_file_path()), "telegram_models.json")
 
 
+def _media_dir_path() -> str:
+    return os.path.join(os.path.dirname(_session_file_path()), "telegram_media")
+
+
 def _resolve_model(raw: str) -> str:
     cleaned = (raw or "").strip()
     if not cleaned:
@@ -121,6 +167,18 @@ def _reply_timeout_s() -> int:
     return DEFAULT_REPLY_TIMEOUT_S
 
 
+def _debounce_window_s() -> float:
+    return _float_env("TELEGRAM_DEBOUNCE_S", DEFAULT_DEBOUNCE_S, 0.0)
+
+
+def _max_debounce_s() -> float:
+    return _float_env("TELEGRAM_MAX_DEBOUNCE_S", DEFAULT_MAX_DEBOUNCE_S, 0.0)
+
+
+def _progress_updates_enabled() -> bool:
+    return not _is_falsy(os.environ.get("TELEGRAM_PROGRESS_UPDATES", "1"))
+
+
 def _get_chat_lock(chat_id: int) -> threading.Lock:
     with _CHAT_LOCKS_GUARD:
         lock = _CHAT_LOCKS.get(chat_id)
@@ -128,6 +186,97 @@ def _get_chat_lock(chat_id: int) -> threading.Lock:
             lock = threading.Lock()
             _CHAT_LOCKS[chat_id] = lock
         return lock
+
+
+def _is_slash_command(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped.startswith("/"):
+        return False
+    first = stripped.split(None, 1)[0].split("@", 1)[0].lower()
+    return first in SLASH_COMMANDS
+
+
+def _normalize_command(text: str) -> str:
+    stripped = (text or "").strip()
+    if not stripped.startswith("/"):
+        return stripped
+    parts = stripped.split(None, 1)
+    cmd = parts[0].split("@", 1)[0].lower()
+    if len(parts) == 1:
+        return cmd
+    return f"{cmd} {parts[1]}"
+
+
+class ChatDebouncer:
+    """Coalesce rapid consecutive messages per chat into a single prompt."""
+
+    def __init__(
+        self,
+        window_s: float,
+        max_wait_s: float,
+        on_flush: Callable[[int, str], None],
+    ) -> None:
+        self.window_s = max(0.0, float(window_s))
+        self.max_wait_s = max(self.window_s, float(max_wait_s))
+        self.on_flush = on_flush
+        self._lock = threading.Lock()
+        self._buffers: dict[int, dict[str, Any]] = {}
+
+    def add(self, chat_id: int, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        if self.window_s <= 0.0:
+            t = threading.Thread(
+                target=self.on_flush, args=(chat_id, cleaned), daemon=True
+            )
+            t.start()
+            return
+
+        now = time.monotonic()
+        with self._lock:
+            entry = self._buffers.get(chat_id)
+            if entry is None:
+                entry = {"parts": [cleaned], "first_at": now, "timer": None}
+                self._buffers[chat_id] = entry
+            else:
+                entry["parts"].append(cleaned)
+                old_timer = entry.get("timer")
+                if old_timer is not None:
+                    old_timer.cancel()
+
+            elapsed = now - float(entry["first_at"])
+            remaining_max = max(0.0, self.max_wait_s - elapsed)
+            delay = min(self.window_s, remaining_max)
+            timer = threading.Timer(delay, self._flush_chat, args=(chat_id,))
+            timer.daemon = True
+            entry["timer"] = timer
+            timer.start()
+
+    def _flush_chat(self, chat_id: int) -> None:
+        with self._lock:
+            entry = self._buffers.pop(chat_id, None)
+        if not entry:
+            return
+        combined = "\n\n".join(entry["parts"]).strip()
+        if combined:
+            self.on_flush(chat_id, combined)
+
+    def cancel(self, chat_id: int) -> bool:
+        with self._lock:
+            entry = self._buffers.pop(chat_id, None)
+        if not entry:
+            return False
+        timer = entry.get("timer")
+        if timer is not None:
+            timer.cancel()
+        return True
+
+    def flush_all(self) -> None:
+        with self._lock:
+            chat_ids = list(self._buffers.keys())
+        for cid in chat_ids:
+            self._flush_chat(cid)
 
 
 def _load_sessions() -> dict[str, str]:
@@ -206,6 +355,50 @@ def _send_tg_typing(token: str, chat_id: int) -> None:
         pass
 
 
+def _send_tg_message_with_id(token: str, chat_id: int, text: str) -> Optional[int]:
+    try:
+        resp = _tg_api(
+            token,
+            "sendMessage",
+            {"chat_id": chat_id, "text": (text or "").strip()[:MAX_TG_MESSAGE_LEN]},
+            timeout=15,
+        )
+        result = resp.get("result")
+        if isinstance(result, dict) and isinstance(result.get("message_id"), int):
+            return result["message_id"]
+    except Exception as exc:
+        _log(f"sendMessage failed for chat {chat_id}: {_redact_token(str(exc), token)}")
+    return None
+
+
+def _edit_tg_message(token: str, chat_id: int, message_id: int, text: str) -> None:
+    try:
+        _tg_api(
+            token,
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": (text or "").strip()[:MAX_TG_MESSAGE_LEN],
+            },
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def _delete_tg_message(token: str, chat_id: int, message_id: int) -> None:
+    try:
+        _tg_api(
+            token,
+            "deleteMessage",
+            {"chat_id": chat_id, "message_id": message_id},
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
 def _send_tg_message(token: str, chat_id: int, text: str) -> None:
     clean = (text or "").strip() or "(пустой ответ)"
     for idx in range(0, len(clean), MAX_TG_MESSAGE_LEN):
@@ -218,8 +411,211 @@ def _send_tg_message(token: str, chat_id: int, text: str) -> None:
                 timeout=15,
             )
         except Exception as exc:
-            _log(f"sendMessage failed for chat {chat_id}: {exc}")
+            _log(f"sendMessage failed for chat {chat_id}: {_redact_token(str(exc), token)}")
             break
+
+
+def _sanitize_filename(name: str, fallback: str = "attachment.bin") -> str:
+    base = os.path.basename((name or "").replace("\\", "/")).strip()
+    if not base or base in (".", ".."):
+        base = fallback
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    if not cleaned:
+        cleaned = fallback
+    if len(cleaned) > 100:
+        stem, ext = os.path.splitext(cleaned)
+        cleaned = stem[: 100 - len(ext)] + ext
+    return cleaned
+
+
+def _download_tg_file(
+    token: str,
+    file_id: str,
+    dest_dir: str,
+    preferred_name: str = "",
+    max_bytes: int = MAX_MEDIA_BYTES,
+) -> tuple[Optional[str], Optional[str]]:
+    if not token or not file_id:
+        return None, "missing token or file_id"
+    try:
+        info = _tg_api(token, "getFile", {"file_id": file_id}, timeout=20)
+        if not info.get("ok"):
+            return None, "Telegram getFile returned ok=false"
+        result = info.get("result") or {}
+        remote_path = str(result.get("file_path") or "").strip()
+        file_size = result.get("file_size")
+        if not remote_path:
+            return None, "Telegram getFile returned empty file_path"
+        if isinstance(file_size, int) and file_size > max_bytes:
+            return None, f"файл слишком большой ({file_size} байт, лимит {max_bytes})"
+
+        os.makedirs(dest_dir, exist_ok=True)
+        fname = _sanitize_filename(preferred_name or os.path.basename(remote_path))
+        local_name = f"{int(time.time() * 1000)}_{fname}"
+        local_path = os.path.join(dest_dir, local_name)
+        tmp_path = f"{local_path}.tmp"
+
+        url = f"https://api.telegram.org/file/bot{token}/{remote_path.lstrip('/')}"
+        total = 0
+        try:
+            with urllib.request.urlopen(url, timeout=60) as resp:
+                with open(tmp_path, "wb") as out:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError(
+                                f"файл превышает лимит {max_bytes} байт при скачивании"
+                            )
+                        out.write(chunk)
+            os.replace(tmp_path, local_path)
+            return local_path, None
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
+    except Exception as exc:
+        safe_err = _redact_token(str(exc), token)
+        return None, safe_err
+
+
+def _sender_display(msg: dict[str, Any]) -> str:
+    sender = msg.get("from")
+    if not isinstance(sender, dict):
+        return "пользователя"
+    first = str(sender.get("first_name") or "").strip()
+    username = str(sender.get("username") or "").strip()
+    if first and username:
+        return f"{first} (@{username})"
+    if first:
+        return first
+    if username:
+        return f"@{username}"
+    return "пользователя"
+
+
+def _extract_attachment_specs(msg: dict[str, Any]) -> list[dict[str, Any]]:
+    specs: list[dict[str, Any]] = []
+    photos = msg.get("photo")
+    if isinstance(photos, list) and photos:
+        largest = photos[-1]
+        if isinstance(largest, dict) and largest.get("file_id"):
+            specs.append(
+                {
+                    "kind": "photo",
+                    "file_id": str(largest["file_id"]),
+                    "name": f"photo_{largest.get('file_unique_id') or 'img'}.jpg",
+                    "mime": "image/jpeg",
+                    "size": largest.get("file_size"),
+                }
+            )
+    doc = msg.get("document")
+    if isinstance(doc, dict) and doc.get("file_id"):
+        specs.append(
+            {
+                "kind": "document",
+                "file_id": str(doc["file_id"]),
+                "name": str(doc.get("file_name") or "document.bin"),
+                "mime": str(doc.get("mime_type") or "application/octet-stream"),
+                "size": doc.get("file_size"),
+            }
+        )
+    voice = msg.get("voice")
+    if isinstance(voice, dict) and voice.get("file_id"):
+        specs.append(
+            {
+                "kind": "voice",
+                "file_id": str(voice["file_id"]),
+                "name": f"voice_{voice.get('file_unique_id') or 'clip'}.ogg",
+                "mime": str(voice.get("mime_type") or "audio/ogg"),
+                "size": voice.get("file_size"),
+            }
+        )
+    audio = msg.get("audio")
+    if isinstance(audio, dict) and audio.get("file_id"):
+        specs.append(
+            {
+                "kind": "audio",
+                "file_id": str(audio["file_id"]),
+                "name": str(audio.get("file_name") or "audio.mp3"),
+                "mime": str(audio.get("mime_type") or "audio/mpeg"),
+                "size": audio.get("file_size"),
+            }
+        )
+    return specs
+
+
+def _extract_incoming_message(
+    token: str,
+    msg: dict[str, Any],
+    media_dir: Optional[str] = None,
+    download_media: bool = True,
+) -> Optional[str]:
+    if not isinstance(msg, dict):
+        return None
+
+    raw_text = msg.get("text")
+    raw_caption = msg.get("caption")
+    body = ""
+    if isinstance(raw_text, str) and raw_text.strip():
+        body = raw_text.strip()
+    elif isinstance(raw_caption, str) and raw_caption.strip():
+        body = raw_caption.strip()
+
+    # Keep slash commands clean so command dispatch works even when replying
+    if body and _is_slash_command(body) and not _extract_attachment_specs(msg):
+        return body
+
+    sections: list[str] = []
+
+    reply_msg = msg.get("reply_to_message")
+    if isinstance(reply_msg, dict):
+        r_text = reply_msg.get("text") or reply_msg.get("caption") or ""
+        if isinstance(r_text, str) and r_text.strip():
+            quote = re.sub(r"\s+", " ", r_text.strip())
+            if len(quote) > MAX_REPLY_QUOTE_CHARS:
+                quote = quote[: MAX_REPLY_QUOTE_CHARS - 1].rstrip() + "…"
+            sections.append(f'[В ответ на сообщение от {_sender_display(reply_msg)}: "{quote}"]')
+
+    attachments = _extract_attachment_specs(msg)
+    if body:
+        sections.append(body)
+    elif attachments:
+        sections.append("Пользователь прислал вложение без подписи:")
+
+    target_media_dir = media_dir or _media_dir_path()
+    for spec in attachments:
+        meta_bits: list[str] = []
+        if spec.get("mime"):
+            meta_bits.append(str(spec["mime"]))
+        if isinstance(spec.get("size"), int):
+            meta_bits.append(f"{spec['size']} байт")
+        meta_str = f" ({', '.join(meta_bits)})" if meta_bits else ""
+
+        if download_media:
+            local_path, err = _download_tg_file(
+                token=token,
+                file_id=spec["file_id"],
+                dest_dir=target_media_dir,
+                preferred_name=spec["name"],
+            )
+            if local_path:
+                sections.append(f"[Вложение ({spec['kind']}): {local_path}{meta_str}]")
+            else:
+                sections.append(
+                    f"[Вложение ({spec['kind']}): не удалось скачать ({err or 'ошибка'}){meta_str}]"
+                )
+        else:
+            sections.append(f"[Вложение ({spec['kind']}): {spec['name']}{meta_str}]")
+
+    if not sections:
+        return None
+    return "\n".join(sections)
 
 
 def _extract_conv_id(obj: Any) -> Optional[str]:
@@ -287,9 +683,21 @@ def _read_max_step_index(conv_id: str, brain_dir: Optional[str] = None) -> int:
     return max_step
 
 
-def _find_final_reply(path: str, prev_max_step: int) -> Optional[str]:
-    latest_step = prev_max_step
-    latest_content: Optional[str] = None
+def _scan_transcript_turn(path: str, prev_max_step: int) -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "final_reply": None,
+        "canceled": False,
+        "terminal_error": None,
+        "max_step": prev_max_step,
+        "tool_count": 0,
+        "last_tool": "",
+    }
+    latest_reply_step = prev_max_step
+    latest_planner_step = prev_max_step
+    latest_planner_status = ""
+    latest_entry_step = prev_max_step
+    latest_entry: Optional[dict[str, Any]] = None
+
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -305,21 +713,59 @@ def _find_final_reply(path: str, prev_max_step: int) -> Optional[str]:
                 step_idx = entry.get("step_index")
                 if not isinstance(step_idx, int) or step_idx <= prev_max_step:
                     continue
-                if entry.get("type") != "PLANNER_RESPONSE":
-                    continue
-                if entry.get("status") != "DONE":
-                    continue
-                tool_calls = entry.get("tool_calls")
-                if isinstance(tool_calls, list) and len(tool_calls) > 0:
-                    continue
-                content = entry.get("content")
-                if isinstance(content, str) and content.strip():
-                    if step_idx >= latest_step:
-                        latest_step = step_idx
-                        latest_content = content.strip()
+
+                if step_idx > state["max_step"]:
+                    state["max_step"] = step_idx
+                if step_idx >= latest_entry_step:
+                    latest_entry_step = step_idx
+                    latest_entry = entry
+
+                etype = entry.get("type")
+                status = str(entry.get("status") or "")
+                if etype == "PLANNER_RESPONSE":
+                    if step_idx >= latest_planner_step:
+                        latest_planner_step = step_idx
+                        latest_planner_status = status
+                    tool_calls = entry.get("tool_calls")
+                    has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
+                    if has_tools:
+                        state["tool_count"] += len(tool_calls)
+                        last_tc = tool_calls[-1]
+                        if isinstance(last_tc, dict) and last_tc.get("name"):
+                            state["last_tool"] = str(last_tc["name"])
+                    elif status == "DONE":
+                        content = entry.get("content")
+                        if isinstance(content, str) and content.strip():
+                            if step_idx >= latest_reply_step:
+                                latest_reply_step = step_idx
+                                state["final_reply"] = content.strip()
     except OSError:
-        return None
-    return latest_content
+        return state
+
+    if state["final_reply"] is not None:
+        return state
+
+    if latest_planner_status == "CANCELED" and latest_planner_step >= latest_entry_step:
+        state["canceled"] = True
+        return state
+
+    if latest_entry is not None:
+        etype = latest_entry.get("type")
+        status = str(latest_entry.get("status") or "")
+        if etype == "ERROR_MESSAGE" or (etype == "PLANNER_RESPONSE" and status == "ERROR"):
+            err_text = str(latest_entry.get("error") or latest_entry.get("content") or "unknown error").strip()
+            if len(err_text) > 500:
+                err_text = err_text[:499] + "…"
+            state["terminal_error"] = {
+                "step_index": latest_entry_step,
+                "error": err_text,
+                "retryable": "attempt " in err_text.lower(),
+            }
+    return state
+
+
+def _find_final_reply(path: str, prev_max_step: int) -> Optional[str]:
+    return _scan_transcript_turn(path, prev_max_step)["final_reply"]
 
 
 def _wait_for_transcript_reply(
@@ -331,32 +777,144 @@ def _wait_for_transcript_reply(
     brain_dir: Optional[str] = None,
     poll_interval_s: float = TRANSCRIPT_POLL_INTERVAL_S,
     send_typing: bool = True,
+    cancel_event: Optional[threading.Event] = None,
+    error_grace_s: float = DEFAULT_ERROR_GRACE_S,
+    retry_error_grace_s: float = DEFAULT_RETRY_ERROR_GRACE_S,
+    progress_updates: Optional[bool] = None,
+    progress_delay_s: float = DEFAULT_PROGRESS_DELAY_S,
+    progress_edit_interval_s: float = DEFAULT_PROGRESS_EDIT_INTERVAL_S,
 ) -> str:
     effective_timeout = float(timeout_s if timeout_s is not None else _reply_timeout_s())
-    deadline = time.monotonic() + effective_timeout
+    started_at = time.monotonic()
+    deadline = started_at + effective_timeout
     last_typing = 0.0
 
-    while time.monotonic() < deadline:
-        now = time.monotonic()
-        if send_typing and token and chat_id and (now - last_typing) >= TYPING_INTERVAL_S:
-            _send_tg_typing(token, chat_id)
-            last_typing = now
-
-        path = _transcript_path(conv_id, brain_dir=brain_dir)
-        if path:
-            reply = _find_final_reply(path, prev_max_step)
-            if reply is not None:
-                return reply
-
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(poll_interval_s, remaining))
-
-    return (
-        f"Ответ ещё формируется или превышен таймаут ({int(effective_timeout)}с).\n"
-        f"Разговор: {conv_id}"
+    enable_progress = (
+        _progress_updates_enabled() if progress_updates is None else bool(progress_updates)
     )
+    use_progress = enable_progress and bool(token) and bool(chat_id)
+    progress_msg_id: Optional[int] = None
+    last_progress_text = ""
+    last_progress_at = 0.0
+
+    error_step_seen: Optional[int] = None
+    error_first_seen_at = 0.0
+
+    def _cleanup_progress() -> None:
+        if progress_msg_id is not None and token and chat_id:
+            _delete_tg_message(token, chat_id, progress_msg_id)
+
+    try:
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return "Ожидание ответа остановлено по команде /stop."
+
+            now = time.monotonic()
+            if send_typing and token and chat_id and (now - last_typing) >= TYPING_INTERVAL_S:
+                _send_tg_typing(token, chat_id)
+                last_typing = now
+
+            path = _transcript_path(conv_id, brain_dir=brain_dir)
+            if path:
+                scan = _scan_transcript_turn(path, prev_max_step)
+                if scan["final_reply"] is not None:
+                    return str(scan["final_reply"])
+
+                if scan["canceled"]:
+                    return "Задача была отменена в Antigravity."
+
+                term_err = scan["terminal_error"]
+                if term_err is not None:
+                    err_step = int(term_err["step_index"])
+                    if error_step_seen is None or err_step != error_step_seen:
+                        error_step_seen = err_step
+                        error_first_seen_at = now
+                    grace = retry_error_grace_s if term_err["retryable"] else error_grace_s
+                    if (now - error_first_seen_at) >= grace:
+                        return f"Ошибка выполнения в Antigravity: {term_err['error']}"
+                elif error_step_seen is not None and int(scan["max_step"]) > error_step_seen:
+                    # Recovered after transient error/retry
+                    error_step_seen = None
+                    error_first_seen_at = 0.0
+
+                if (
+                    use_progress
+                    and int(scan["tool_count"]) > 0
+                    and (now - started_at) >= progress_delay_s
+                ):
+                    tool_suffix = f", инструмент: {scan['last_tool']}" if scan["last_tool"] else ""
+                    progress_text = f"⏳ Выполняю задачу... (шагов: {scan['tool_count']}{tool_suffix})"
+                    if progress_msg_id is None:
+                        progress_msg_id = _send_tg_message_with_id(token, chat_id, progress_text)
+                        last_progress_text = progress_text
+                        last_progress_at = now
+                    elif (
+                        progress_text != last_progress_text
+                        and (now - last_progress_at) >= progress_edit_interval_s
+                    ):
+                        _edit_tg_message(token, chat_id, progress_msg_id, progress_text)
+                        last_progress_text = progress_text
+                        last_progress_at = now
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sleep_for = min(poll_interval_s, remaining)
+            if cancel_event is not None:
+                cancel_event.wait(timeout=sleep_for)
+            else:
+                time.sleep(sleep_for)
+
+        return (
+            f"Ответ ещё формируется или превышен таймаут ({int(effective_timeout)}с).\n"
+            f"Разговор: {conv_id}"
+        )
+    finally:
+        _cleanup_progress()
+
+
+def _register_active_run(chat_id: int, conv_id: Optional[str]) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "cancel_event": threading.Event(),
+        "proc": None,
+        "conv_id": conv_id,
+        "started_at": time.monotonic(),
+    }
+    with _ACTIVE_RUNS_LOCK:
+        _ACTIVE_RUNS[chat_id] = entry
+    return entry
+
+
+def _clear_active_run(chat_id: int, entry: dict[str, Any]) -> None:
+    with _ACTIVE_RUNS_LOCK:
+        if _ACTIVE_RUNS.get(chat_id) is entry:
+            _ACTIVE_RUNS.pop(chat_id, None)
+
+
+def _get_active_run_summary(chat_id: int) -> Optional[dict[str, Any]]:
+    with _ACTIVE_RUNS_LOCK:
+        entry = _ACTIVE_RUNS.get(chat_id)
+        if not entry:
+            return None
+        return {
+            "conv_id": entry.get("conv_id"),
+            "elapsed_s": int(time.monotonic() - float(entry.get("started_at") or time.monotonic())),
+        }
+
+
+def _cancel_active_run(chat_id: int) -> bool:
+    with _ACTIVE_RUNS_LOCK:
+        entry = _ACTIVE_RUNS.get(chat_id)
+    if not entry:
+        return False
+    entry["cancel_event"].set()
+    proc = entry.get("proc")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    return True
 
 
 def _run_agentapi(
@@ -366,6 +924,8 @@ def _run_agentapi(
     conv_id: Optional[str],
     sessions: dict[str, str],
     model: str = DEFAULT_MODEL,
+    cancel_event: Optional[threading.Event] = None,
+    run_entry: Optional[dict[str, Any]] = None,
 ) -> tuple[str, Optional[str]]:
     active_model = _resolve_model(model)
     prev_max_step = _read_max_step_index(conv_id) if conv_id else -1
@@ -404,6 +964,9 @@ def _run_agentapi(
     if not new_conv_id:
         return "agentapi не вернул conversationId.", conv_id
 
+    if run_entry is not None:
+        run_entry["conv_id"] = new_conv_id
+
     if new_conv_id != conv_id:
         with _SESSIONS_LOCK:
             sessions[str(chat_id)] = new_conv_id
@@ -415,6 +978,7 @@ def _run_agentapi(
         token=token,
         chat_id=chat_id,
         timeout_s=_reply_timeout_s(),
+        cancel_event=cancel_event,
     )
     return reply, new_conv_id
 
@@ -423,25 +987,71 @@ def _run_agy_cli(
     user_text: str,
     conv_id: Optional[str],
     model: str = DEFAULT_MODEL,
+    cancel_event: Optional[threading.Event] = None,
+    run_entry: Optional[dict[str, Any]] = None,
 ) -> tuple[str, Optional[str]]:
     cmd = ["agy", "-p", user_text, "--output-format", "json", "--sandbox"]
     if model:
         cmd.extend(["--model", _resolve_model(model)])
     if conv_id:
         cmd.extend(["--conversation", conv_id])
-    res = subprocess.run(
+
+    proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=300,
     )
-    if res.returncode != 0:
-        err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+    if run_entry is not None:
+        run_entry["proc"] = proc
+
+    deadline = time.monotonic() + float(_reply_timeout_s())
+    while proc.poll() is None:
+        if cancel_event is not None and cancel_event.is_set():
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            return "Выполнение agy остановлено по команде /stop.", conv_id
+        if time.monotonic() >= deadline:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=_reply_timeout_s())
+        if cancel_event is not None:
+            cancel_event.wait(timeout=0.25)
+        else:
+            time.sleep(0.25)
+
+    stdout, stderr = proc.communicate()
+    if proc.returncode != 0:
+        err = (stderr or stdout or f"exit {proc.returncode}").strip()
         return f"Ошибка agy: {err}", conv_id
 
-    reply, detected_id = _extract_response_text(res.stdout)
+    reply, detected_id = _extract_response_text(stdout or "")
     return reply or "(пустой ответ от agy)", detected_id or conv_id
+
+
+def _handle_stop_command(
+    token: str,
+    chat_id: int,
+    debouncer: Optional[ChatDebouncer] = None,
+) -> None:
+    cancelled_buf = debouncer.cancel(chat_id) if debouncer is not None else False
+    cancelled_run = _cancel_active_run(chat_id)
+    if cancelled_run or cancelled_buf:
+        parts = []
+        if cancelled_buf:
+            parts.append("отменён буфер сообщений")
+        if cancelled_run:
+            parts.append("запрошена остановка текущей задачи")
+        _send_tg_message(token, chat_id, f"Остановка: {', '.join(parts)}.")
+    else:
+        _send_tg_message(token, chat_id, "Сейчас нет активной выполняемой задачи.")
 
 
 def _handle_message(
@@ -451,11 +1061,16 @@ def _handle_message(
     models: dict[str, str],
     chat_id: int,
     text: str,
+    debouncer: Optional[ChatDebouncer] = None,
 ) -> None:
+    stripped = _normalize_command(text)
+    if stripped == "/stop":
+        _handle_stop_command(token, chat_id, debouncer=debouncer)
+        return
+
     lock = _get_chat_lock(chat_id)
     with lock:
         key = str(chat_id)
-        stripped = text.strip()
         default_model = _default_model()
 
         if stripped in ("/start", "/help"):
@@ -465,10 +1080,12 @@ def _handle_message(
                 "Hermes Kit Telegram Bridge активен.\n"
                 "Команды:\n"
                 "/model [name] — посмотреть или сменить модель (helium, helium-med, neon, hydrogen, pro или ID)\n"
-                "/new — начать новый разговор Antigravity\n"
-                "/status — показать активный backend, модель и ID разговора\n"
+                "/new, /reset — начать новый разговор Antigravity\n"
+                "/stop — остановить текущее ожидание/задачу и очистить буфер debounce\n"
+                "/status — показать backend, модель, ID разговора, debounce и статус задачи\n"
                 "/help — эта справка\n\n"
-                "Любое другое сообщение отправляется в Antigravity как задача.",
+                "Поддерживаются быстрые серии сообщений (debounce), подписи (caption), "
+                "ответы (reply_to_message), фото, документы, голосовые и аудио.",
             )
             return
 
@@ -497,7 +1114,7 @@ def _handle_message(
             )
             return
 
-        if stripped == "/new":
+        if stripped in ("/new", "/reset"):
             with _SESSIONS_LOCK:
                 sessions.pop(key, None)
             _save_sessions(sessions)
@@ -512,10 +1129,17 @@ def _handle_message(
             with _SESSIONS_LOCK:
                 conv = sessions.get(key) or "(не создан)"
                 active_model = models.get(key) or default_model
+            active = _get_active_run_summary(chat_id)
+            active_str = f"выполняется ({active['elapsed_s']}с)" if active else "свободен"
             _send_tg_message(
                 token,
                 chat_id,
-                f"Backend: {backend}\nModel: {active_model}\nConversation: {conv}",
+                f"Backend: {backend}\n"
+                f"Model: {active_model}\n"
+                f"Conversation: {conv}\n"
+                f"Debounce: {_debounce_window_s():.1f}с\n"
+                f"Progress updates: {'on' if _progress_updates_enabled() else 'off'}\n"
+                f"Task: {active_str}",
             )
             return
 
@@ -523,6 +1147,7 @@ def _handle_message(
             conv_id = sessions.get(key)
             active_model = models.get(key) or default_model
 
+        run_entry = _register_active_run(chat_id, conv_id)
         try:
             if backend == "agentapi":
                 reply, new_conv_id = _run_agentapi(
@@ -532,12 +1157,16 @@ def _handle_message(
                     conv_id=conv_id,
                     sessions=sessions,
                     model=active_model,
+                    cancel_event=run_entry["cancel_event"],
+                    run_entry=run_entry,
                 )
             elif backend == "agy":
                 reply, new_conv_id = _run_agy_cli(
                     stripped,
                     conv_id,
                     model=active_model,
+                    cancel_event=run_entry["cancel_event"],
+                    run_entry=run_entry,
                 )
             else:
                 reply = "Не найден ни agentapi, ни agy в PATH."
@@ -546,8 +1175,10 @@ def _handle_message(
             reply = "Превышен таймаут ожидания ответа от Antigravity."
             new_conv_id = conv_id
         except Exception as exc:
-            reply = f"Ошибка вызова backend ({backend}): {exc}"
+            reply = f"Ошибка вызова backend ({backend}): {_redact_token(str(exc), token)}"
             new_conv_id = conv_id
+        finally:
+            _clear_active_run(chat_id, run_entry)
 
         if new_conv_id and new_conv_id != conv_id:
             with _SESSIONS_LOCK:
@@ -583,7 +1214,11 @@ def main() -> int:
             "backend": backend,
             "default_model": _default_model(),
             "allowed_count": len(allowed_ids),
+            "debounce_s": _debounce_window_s(),
+            "max_debounce_s": _max_debounce_s(),
+            "progress_updates": _progress_updates_enabled(),
             "session_file": _session_file_path(),
+            "media_dir": _media_dir_path(),
             "brain_dir": _brain_dir_path(),
             "errors": errors,
         }
@@ -603,13 +1238,27 @@ def main() -> int:
         return 3
 
     default_model = _default_model()
+    debounce_s = _debounce_window_s()
+    max_debounce_s = _max_debounce_s()
     _log(
         f"Starting long-polling loop (backend={backend}, "
-        f"default_model={default_model}, allowed_users={len(allowed_ids)})."
+        f"default_model={default_model}, debounce_s={debounce_s}, "
+        f"allowed_users={len(allowed_ids)})."
     )
     sessions = _load_sessions()
     models = _load_models()
     offset = 0
+
+    def _on_debounced(chat_id: int, combined_text: str) -> None:
+        _handle_message(
+            token, backend, sessions, models, chat_id, combined_text, debouncer=debouncer
+        )
+
+    debouncer = ChatDebouncer(
+        window_s=debounce_s,
+        max_wait_s=max_debounce_s,
+        on_flush=_on_debounced,
+    )
 
     while True:
         try:
@@ -634,24 +1283,32 @@ def main() -> int:
                 sender_id = sender.get("id")
                 if sender_id not in allowed_ids:
                     continue
-                text = msg.get("text")
                 chat = msg.get("chat") or {}
                 chat_id = chat.get("id")
-                if isinstance(text, str) and text.strip() and isinstance(chat_id, int):
+                if not isinstance(chat_id, int):
+                    continue
+                incoming = _extract_incoming_message(token, msg)
+                if not incoming:
+                    continue
+                if _is_slash_command(incoming):
                     t = threading.Thread(
                         target=_handle_message,
-                        args=(token, backend, sessions, models, chat_id, text),
+                        args=(token, backend, sessions, models, chat_id, incoming),
+                        kwargs={"debouncer": debouncer},
                         daemon=True,
                     )
                     t.start()
+                else:
+                    debouncer.add(chat_id, incoming)
         except KeyboardInterrupt:
             _log("Stopping on keyboard interrupt.")
+            debouncer.flush_all()
             return 0
         except urllib.error.HTTPError as exc:
             _log(f"Telegram HTTP error {exc.code}: {exc.reason}")
             time.sleep(5)
         except Exception as exc:
-            _log(f"Polling error: {exc}")
+            _log(f"Polling error: {_redact_token(str(exc), token)}")
             time.sleep(3)
 
 

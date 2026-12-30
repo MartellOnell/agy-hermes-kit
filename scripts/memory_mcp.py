@@ -13,9 +13,10 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import memory_store  # noqa: E402
+import skill_store  # noqa: E402
 
 SERVER_NAME = "agy-hermes-kit-memory"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.1.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -255,6 +256,102 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["query"],
         },
     },
+    {
+        "name": "skill_manage",
+        "description": (
+            "Hermes-style self-improving skill manager for user-owned SKILL.md directories "
+            "(defaults to ~/.gemini/config/skills/ so plugin updates never overwrite them; "
+            "or <workspace>/.agents/skills/ with scope='workspace'). Supports list, read, "
+            "create, patch, touch, archive, restore, sweep (stale >=14d, archive >=30d), and delete. "
+            "Validates kebab-case names, YAML frontmatter, secrets, and prompt injections."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "list",
+                        "read",
+                        "create",
+                        "patch",
+                        "touch",
+                        "archive",
+                        "restore",
+                        "sweep",
+                        "delete",
+                    ],
+                    "description": "Lifecycle action to perform.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Skill directory name in lowercase kebab-case (required except for list/sweep).",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "workspace"],
+                    "default": "global",
+                    "description": "Where skills live: global (~/.gemini/config/skills) or workspace (<workspace>/.agents/skills).",
+                },
+                "workspace_path": {
+                    "type": "string",
+                    "description": "Absolute workspace root path (required when scope='workspace').",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Skill YAML frontmatter description (for create or patch).",
+                },
+                "body": {
+                    "type": "string",
+                    "description": "Markdown body for create when raw 'content' is not provided.",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Full raw SKILL.md content including YAML frontmatter (for create).",
+                },
+                "old_text": {
+                    "type": "string",
+                    "description": "Unique exact substring to replace during patch.",
+                },
+                "new_text": {
+                    "type": "string",
+                    "description": "Replacement text paired with old_text during patch.",
+                },
+                "append_text": {
+                    "type": "string",
+                    "description": "Markdown section to append during patch.",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow overwriting an existing skill on create or restore.",
+                },
+                "include_archived": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include archived skills (.archive/) when action='list'.",
+                },
+                "stale_days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 14,
+                    "description": "Days without use before a skill is marked stale.",
+                },
+                "archive_days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 30,
+                    "description": "Days without use before a skill becomes an archive candidate.",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Preview sweep actions without moving directories (set false to archive).",
+                },
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -336,6 +433,24 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return memory_store.search_transcripts(
             query=args.get("query", ""),
             limit=args.get("limit", 10),
+        )
+    if name == "skill_manage":
+        return skill_store.manage_skill(
+            action=args.get("action", ""),
+            name=args.get("name", ""),
+            scope=args.get("scope", "global"),
+            workspace_path=args.get("workspace_path"),
+            description=args.get("description", ""),
+            body=args.get("body", ""),
+            content=args.get("content", ""),
+            old_text=args.get("old_text", ""),
+            new_text=args.get("new_text", ""),
+            append_text=args.get("append_text", ""),
+            overwrite=bool(args.get("overwrite", False)),
+            include_archived=bool(args.get("include_archived", False)),
+            stale_days=args.get("stale_days", 14),
+            archive_days=args.get("archive_days", 30),
+            dry_run=bool(args.get("dry_run", True)),
         )
     raise KeyError(f"Unknown tool: {name}")
 

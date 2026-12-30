@@ -15,11 +15,24 @@ description: >-
 
 - **Mandatory allowlist**: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_IDS` (comma-separated numeric Telegram user IDs) are both required; the script refuses to start if either is missing.
 - Messages from any user ID not in `TELEGRAM_ALLOWED_USER_IDS` are silently ignored.
+- Bot tokens are redacted from error messages and stderr logs (including media download failures).
 - Supported bot commands:
   - `/start`, `/help` — show usage.
   - `/model [name]` — show or switch the model for this chat (default: `gemini-helium-high`; aliases: `helium`, `helium-med`, `helium-low`, `neon`, `hydrogen`, `flash`, `pro`, or any exact model ID).
-  - `/new` — reset the mapped Antigravity conversation ID for that chat (next message starts a fresh conversation).
-  - `/status` — display active backend (`agentapi` or `agy`), active model, and current mapped conversation ID.
+  - `/new`, `/reset` — reset the mapped Antigravity conversation ID for that chat (next message starts a fresh conversation).
+  - `/stop` — non-blocking stop: cancels any buffered debounce messages, aborts waiting on `transcript_full.jsonl`, or terminates a running `agy` subprocess immediately.
+  - `/status` — display active backend (`agentapi` or `agy`), active model, mapped conversation ID, debounce window, progress update flag, and whether a task is currently running.
+
+## Runtime Features & Env Vars
+
+- **Inbound debounce**: rapid consecutive non-command messages are coalesced into a single prompt.
+  - `TELEGRAM_DEBOUNCE_S` (default `1.8`, set `0` to disable)
+  - `TELEGRAM_MAX_DEBOUNCE_S` (default `8.0`)
+- **Rich message inputs**: supports `caption`, `reply_to_message` quote context, and downloads `photo` (largest size), `document`, `voice`, and `audio` attachments (up to 20 MB) into `<data_dir>/telegram_media/`.
+- **Early error/cancel exit**: detects `CANCELED` and `ERROR_MESSAGE` / `status == "ERROR"` entries in `transcript_full.jsonl` with a short grace window (3s for terminal errors, 15s for retryable attempts) and resets cleanly if a newer recovery step appears.
+- **Live progress status message**: during multi-tool runs, posts a single temporary message (`⏳ Выполняю задачу...`) updated via `editMessageText` and deleted automatically when the final answer arrives.
+  - `TELEGRAM_PROGRESS_UPDATES` (default `1`, set `0` to disable)
+- **Other optional env vars**: `ANTIGRAVITY_MODEL` (default `gemini-helium-high`), `REPLY_TIMEOUT_S` (default `300`), `BRIDGE_BACKEND` (`agentapi` or `agy`).
 
 ## Setup Steps
 
@@ -51,4 +64,4 @@ description: >-
 
 ## How `agentapi` Replies Work
 
-When running in `agentapi` mode, `telegram_bridge.py` submits the user's message directly via `agentapi new-conversation` / `send-message` and watches `~/.gemini/antigravity/brain/<conversationId>/.system_generated/logs/transcript_full.jsonl` (with fallback to `transcript.jsonl`) on a background worker thread until the final `PLANNER_RESPONSE` (`status == "DONE"` without pending `tool_calls`) is written. While waiting, it sends Telegram `typing` actions, then posts the full answer straight back through the Bot API (`sendMessage`), keeping `getUpdates` polling non-blocking and per-chat turns strictly serialized.
+When running in `agentapi` mode, `telegram_bridge.py` submits the user's message directly via `agentapi new-conversation` / `send-message` and watches `~/.gemini/antigravity/brain/<conversationId>/.system_generated/logs/transcript_full.jsonl` (with fallback to `transcript.jsonl`) on a background worker thread until a final `PLANNER_RESPONSE` (`status == "DONE"` without pending `tool_calls`), a `CANCELED` marker, a terminal error (after grace period), or `/stop`. While waiting, it sends Telegram `typing` actions and optional live progress edits, then removes the temporary progress message and posts the full answer via `sendMessage`, keeping `getUpdates` polling non-blocking and per-chat turns serialized.

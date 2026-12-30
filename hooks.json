@@ -7,5 +7,21 @@
         "timeout": 5
       }
     ]
+  },
+  "hermes-runtime-nudges": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/runtime_nudge_hook.py --event PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/runtime_nudge_hook.py --event Stop",
+        "timeout": 5
+      }
+    ]
   }
 }
