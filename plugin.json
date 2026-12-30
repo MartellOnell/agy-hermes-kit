@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-hermes-kit",
   "displayName": "AGY Hermes Kit",
-  "version": "1.2.0",
+  "version": "1.5.0",
   "author": "MartellOnell",
   "homepage": "https://github.com/MartellOnell/agy-hermes-kit",
   "repository": "https://github.com/MartellOnell/agy-hermes-kit",
@@ -20,6 +20,9 @@
     "skills",
     "automation",
     "telegram",
-    "subagents"
+    "subagents",
+    "docker",
+    "ssh",
+    "sandboxes"
   ]
 }

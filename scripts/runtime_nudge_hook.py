@@ -24,7 +24,9 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import loop_control  # noqa: E402
 import memory_store  # noqa: E402
+import review_queue  # noqa: E402
 
 DEFAULT_STATE_FILE = os.path.expanduser(
     "~/.gemini/config/plugin-data/agy-hermes-kit/hook_state.json"
@@ -45,6 +47,24 @@ def _is_truthy(val: str) -> bool:
 
 def _is_falsy(val: str) -> bool:
     return (val or "").strip().lower() in ("0", "false", "no", "off")
+
+
+def _background_review_mode() -> str:
+    raw = os.environ.get("HERMES_BACKGROUND_REVIEW", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return "off"
+    if raw in ("1", "true", "yes", "on", "daemon"):
+        return "on"
+    return "auto"
+
+
+def _should_use_background_review() -> bool:
+    mode = _background_review_mode()
+    if mode == "off":
+        return False
+    if mode == "on":
+        return True
+    return review_queue.is_daemon_alive()
 
 
 def _int_env(name: str, default: int, minimum: int) -> int:
@@ -117,9 +137,10 @@ def _emit(obj: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def _analyze_last_turn(transcript_path: str) -> tuple[int, int, bool]:
-    """Return (last_user_step, tool_steps_since_user, already_forged)."""
+def _analyze_last_turn(transcript_path: str) -> tuple[int, int, int, bool]:
+    """Return (last_user_step, max_step, tool_steps_since_user, already_forged)."""
     last_user_step = -1
+    max_step = 0
     entries: list[dict[str, Any]] = []
     with open(transcript_path, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -133,8 +154,10 @@ def _analyze_last_turn(transcript_path: str) -> tuple[int, int, bool]:
             if not isinstance(entry, dict):
                 continue
             entries.append(entry)
+            step_idx = entry.get("step_index")
+            if isinstance(step_idx, int) and step_idx > max_step:
+                max_step = step_idx
             if entry.get("type") == "USER_INPUT":
-                step_idx = entry.get("step_index")
                 if isinstance(step_idx, int):
                     last_user_step = step_idx
 
@@ -171,7 +194,7 @@ def _analyze_last_turn(transcript_path: str) -> tuple[int, int, bool]:
             generic_steps += 1
 
     tool_steps = planner_tool_calls if planner_tool_calls > 0 else generic_steps
-    return last_user_step, tool_steps, already_forged
+    return last_user_step, max_step, tool_steps, already_forged
 
 
 def _token_bucket_size() -> int:
@@ -229,16 +252,42 @@ def _read_latest_context_tokens(transcript_path: str) -> tuple[int, int, int]:
 
 
 def _handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
-    invocation_num = payload.get("invocationNum")
-    if invocation_num is None:
-        return {}
-    try:
-        if int(invocation_num) != 0:
-            return {}
-    except (TypeError, ValueError):
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    if transcript_path and review_queue.is_background_review_transcript(transcript_path):
         return {}
 
     conv_id = str(payload.get("conversationId") or "default").strip() or "default"
+
+    # A. Real /stop termination (runs on ANY invocationNum, even if nudges disabled)
+    cancel = loop_control.consume_cancel(conv_id)
+    if cancel:
+        return {
+            "injectSteps": [
+                {
+                    "errorMessage": {
+                        "userMessage": str(cancel.get("reason") or "Stopped via /stop.")
+                    }
+                }
+            ],
+            "terminationBehavior": "terminate",
+        }
+
+    steps: list[dict[str, Any]] = []
+
+    # B. Mid-loop steering messages (runs on ANY invocationNum)
+    steers = loop_control.pop_steer_messages(conv_id)
+    if steers:
+        steer_text = "\n\n".join(str(s.get("text") or "").strip() for s in steers if s.get("text"))
+        if steer_text:
+            steps.append(
+                {
+                    "userMessage": "[Mid-loop steering update from user]:\n" + steer_text,
+                }
+            )
+
+    if _is_truthy(os.environ.get("HERMES_DISABLE_NUDGES", "0")):
+        return {"injectSteps": steps} if steps else {}
+
     state_path = _state_file_path(payload)
     state = _load_state(state_path)
     conv_state = state.get(conv_id)
@@ -248,105 +297,182 @@ def _handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     notes: list[str] = []
     dirty = False
 
-    # 1. Periodic / pre-compression memory flush nudge (steps OR real context tokens)
-    try:
-        initial_steps = int(payload.get("initialNumSteps") or 0)
-    except (TypeError, ValueError):
-        initial_steps = 0
-    step_bucket_size = _int_env(
-        "HERMES_MEMORY_NUDGE_STEPS", DEFAULT_MEMORY_NUDGE_STEPS, MIN_MEMORY_NUDGE_STEPS
-    )
-    step_bucket = initial_steps // step_bucket_size if step_bucket_size > 0 else 0
-    last_step_bucket = int(conv_state.get("last_memory_bucket") or 0)
-    step_triggered = step_bucket >= 1 and step_bucket > last_step_bucket
-
-    transcript_path = str(payload.get("transcriptPath") or "").strip()
-    context_tokens, _, _ = _read_latest_context_tokens(transcript_path)
-    tok_bucket_size = _token_bucket_size()
-    token_bucket = (
-        context_tokens // tok_bucket_size if (tok_bucket_size > 0 and context_tokens > 0) else 0
-    )
-    last_token_bucket = int(conv_state.get("last_token_bucket") or 0)
-    token_triggered = token_bucket >= 1 and token_bucket > last_token_bucket
-
-    if step_triggered or token_triggered:
-        conv_state["last_memory_bucket"] = max(last_step_bucket, step_bucket)
-        conv_state["last_token_bucket"] = max(last_token_bucket, token_bucket)
+    # C. Stuck-loop breaker warning (runs on ANY invocationNum)
+    pending_stuck = conv_state.pop("pending_stuck_loop_nudge", None)
+    if isinstance(pending_stuck, dict):
         dirty = True
-        mem_usage = ""
+        s_tool = str(pending_stuck.get("tool") or "tool")
+        s_streak = int(pending_stuck.get("streak") or 3)
+        s_err = str(pending_stuck.get("error") or "")
+        steps.append(
+            {
+                "systemMessage": {
+                    "systemMessage": (
+                        "<hermes_loop_breaker>\n"
+                        f"Stuck-loop warning: tool `{s_tool}` failed {s_streak} times in a row "
+                        f"with the same error ({s_err}). Pause, re-examine your assumptions, "
+                        "inspect actual state/logs, or switch strategy instead of repeating the same call.\n"
+                        "</hermes_loop_breaker>"
+                    )
+                }
+            }
+        )
+
+    # D. Turn-start memory flush & skill-forge nudges (invocationNum == 0 only)
+    invocation_num = payload.get("invocationNum")
+    is_turn_start = False
+    if invocation_num is not None:
         try:
-            mem_stats = memory_store.curated_memory_stats("memory")
-            user_stats = memory_store.curated_memory_stats("user")
-            mem_usage = (
-                f" (MEMORY.md: {mem_stats['percent']}% [{mem_stats['chars']}/{mem_stats['limit']} chars], "
-                f"USER.md: {user_stats['percent']}% [{user_stats['chars']}/{user_stats['limit']} chars])"
-            )
-        except Exception:
-            pass
-        trigger_parts = [f"step {initial_steps}"]
-        if context_tokens > 0:
-            trigger_parts.append(f"~{max(1, context_tokens // 1000)}k context tokens")
-        notes.append(
-            f"Memory flush check at {', '.join(trigger_parts)}{mem_usage}: "
-            "before context compaction or wrapping up, save any new durable user preferences, "
-            "environment conventions, key decisions, or pitfalls via `memory(action=\"add\"|\"replace\", ...)` "
-            "(or `memory_save(...)` for overflow notes). Never save secrets. Skip silently if nothing durable emerged."
-        )
+            is_turn_start = int(invocation_num) == 0
+        except (TypeError, ValueError):
+            is_turn_start = False
 
-    # 2. Queued skill-forge nudge from a completed complex turn
-    pending_skill = conv_state.pop("pending_skill_nudge", None)
-    if isinstance(pending_skill, dict):
-        dirty = True
-        t_steps = int(pending_skill.get("tool_steps") or 0)
-        notes.append(
-            f"Skill forge check: the previous turn executed {t_steps} tool steps. "
-            "If it solved a repeatable, multi-step workflow, consider capturing or patching a reusable "
-            "skill with `skill_manage(action=\"create\"|\"patch\", ...)` (or suggest it briefly to the user). "
-            "Skip silently if it was a one-off task."
+    if is_turn_start:
+        # 1. Periodic / pre-compression memory flush nudge (steps OR real context tokens)
+        try:
+            initial_steps = int(payload.get("initialNumSteps") or 0)
+        except (TypeError, ValueError):
+            initial_steps = 0
+        step_bucket_size = _int_env(
+            "HERMES_MEMORY_NUDGE_STEPS", DEFAULT_MEMORY_NUDGE_STEPS, MIN_MEMORY_NUDGE_STEPS
         )
+        step_bucket = initial_steps // step_bucket_size if step_bucket_size > 0 else 0
+        last_step_bucket = int(conv_state.get("last_memory_bucket") or 0)
+        step_triggered = step_bucket >= 1 and step_bucket > last_step_bucket
+
+        context_tokens, _, _ = _read_latest_context_tokens(transcript_path)
+        tok_bucket_size = _token_bucket_size()
+        token_bucket = (
+            context_tokens // tok_bucket_size if (tok_bucket_size > 0 and context_tokens > 0) else 0
+        )
+        last_token_bucket = int(conv_state.get("last_token_bucket") or 0)
+        token_triggered = token_bucket >= 1 and token_bucket > last_token_bucket
+
+        if step_triggered or token_triggered:
+            conv_state["last_memory_bucket"] = max(last_step_bucket, step_bucket)
+            conv_state["last_token_bucket"] = max(last_token_bucket, token_bucket)
+            dirty = True
+            mem_usage = ""
+            try:
+                mem_stats = memory_store.curated_memory_stats("memory")
+                user_stats = memory_store.curated_memory_stats("user")
+                mem_usage = (
+                    f" (MEMORY.md: {mem_stats['percent']}% [{mem_stats['chars']}/{mem_stats['limit']} chars], "
+                    f"USER.md: {user_stats['percent']}% [{user_stats['chars']}/{user_stats['limit']} chars])"
+                )
+            except Exception:
+                pass
+            trigger_parts = [f"step {initial_steps}"]
+            if context_tokens > 0:
+                trigger_parts.append(f"~{max(1, context_tokens // 1000)}k context tokens")
+            notes.append(
+                f"Memory flush check at {', '.join(trigger_parts)}{mem_usage}: "
+                "before context compaction or wrapping up, save any new durable user preferences, "
+                "environment conventions, key decisions, or pitfalls via `memory(action=\"add\"|\"replace\", ...)` "
+                "(or `memory_save(...)` for overflow notes). Never save secrets. Skip silently if nothing durable emerged."
+            )
+
+        # 2. Queued skill-forge nudge from a completed complex turn
+        pending_skill = conv_state.pop("pending_skill_nudge", None)
+        if isinstance(pending_skill, dict):
+            dirty = True
+            t_steps = int(pending_skill.get("tool_steps") or 0)
+            notes.append(
+                f"Skill forge check: the previous turn executed {t_steps} tool steps. "
+                "If it solved a repeatable, multi-step workflow, consider capturing or patching a reusable "
+                "skill with `skill_manage(action=\"create\"|\"patch\", ...)` (or suggest it briefly to the user). "
+                "Skip silently if it was a one-off task."
+            )
 
     if dirty:
         conv_state["updated_at"] = _now_iso()
         state[conv_id] = conv_state
         _save_state(state_path, state)
 
-    if not notes:
+    if notes:
+        body = "<hermes_runtime_nudge>\n" + "\n\n".join(notes) + "\n</hermes_runtime_nudge>"
+        steps.append({"systemMessage": {"systemMessage": body}})
+
+    if not steps:
+        return {}
+    return {"injectSteps": steps}
+
+
+def _handle_post_invocation(payload: dict[str, Any]) -> dict[str, Any]:
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    if transcript_path and review_queue.is_background_review_transcript(transcript_path):
         return {}
 
-    body = "<hermes_runtime_nudge>\n" + "\n\n".join(notes) + "\n</hermes_runtime_nudge>"
-    return {
-        "injectSteps": [
-            {
-                "systemMessage": {
-                    "systemMessage": body,
+    conv_id = str(payload.get("conversationId") or "default").strip() or "default"
+    cancel = loop_control.consume_cancel(conv_id)
+    if cancel:
+        return {
+            "injectSteps": [
+                {
+                    "errorMessage": {
+                        "userMessage": str(cancel.get("reason") or "Stopped via /stop.")
+                    }
                 }
+            ],
+            "terminationBehavior": "terminate",
+        }
+
+    steers = loop_control.pop_steer_messages(conv_id)
+    if steers:
+        steer_text = "\n\n".join(str(s.get("text") or "").strip() for s in steers if s.get("text"))
+        if steer_text:
+            return {
+                "injectSteps": [
+                    {
+                        "userMessage": "[Mid-loop steering update from user]:\n" + steer_text,
+                    }
+                ],
+                "terminationBehavior": "force_continue",
             }
-        ]
-    }
+    return {}
 
 
 def _handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
-    if _is_falsy(os.environ.get("HERMES_SKILL_NUDGE_ENABLED", "1")):
+    if _is_truthy(os.environ.get("HERMES_DISABLE_NUDGES", "0")):
         return {}
-    if payload.get("terminationReason") != "NO_TOOL_CALL":
+    term_reason = str(payload.get("terminationReason") or "")
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return {}
+    if review_queue.is_background_review_transcript(transcript_path):
+        return {}
+
+    # Emergency memory flush on hard cap stops (never force continue here)
+    if term_reason in ("MAX_TOKEN_BUDGET_EXCEEDED", "MAX_INVOCATIONS"):
+        if _background_review_mode() != "off":
+            last_user_step, _, tool_steps, _ = _analyze_last_turn(transcript_path)
+            context_tokens, _, _ = _read_latest_context_tokens(transcript_path)
+            conv_id = str(payload.get("conversationId") or "default").strip() or "default"
+            digest = review_queue.extract_turn_digest(transcript_path)
+            review_queue.enqueue_review(
+                conv_id=conv_id,
+                review_type="memory",
+                transcript_path=transcript_path,
+                user_step=last_user_step,
+                tool_steps=tool_steps,
+                context_tokens=context_tokens,
+                digest=digest,
+            )
+        return {}
+
+    if term_reason != "NO_TOOL_CALL":
         return {}
     if not payload.get("fullyIdle", True):
         return {}
     if payload.get("continuationActive", False):
         return {}
 
-    transcript_path = str(payload.get("transcriptPath") or "").strip()
-    if not transcript_path or not os.path.isfile(transcript_path):
-        return {}
-
-    last_user_step, tool_steps, already_forged = _analyze_last_turn(transcript_path)
+    last_user_step, max_step, tool_steps, already_forged = _analyze_last_turn(transcript_path)
     threshold = _int_env(
         "HERMES_SKILL_NUDGE_TOOL_STEPS",
         DEFAULT_SKILL_NUDGE_TOOL_STEPS,
         MIN_SKILL_NUDGE_TOOL_STEPS,
     )
-    if tool_steps < threshold or already_forged:
-        return {}
 
     conv_id = str(payload.get("conversationId") or "default").strip() or "default"
     state_path = _state_file_path(payload)
@@ -356,14 +482,35 @@ def _handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
         conv_state = {}
 
     last_nudged_user_step = int(conv_state.get("last_skill_nudge_user_step", -1))
-    if last_user_step >= 0 and last_user_step <= last_nudged_user_step:
-        return {}
+    skill_enabled = not _is_falsy(os.environ.get("HERMES_SKILL_NUDGE_ENABLED", "1"))
+    skill_due = (
+        skill_enabled
+        and tool_steps >= threshold
+        and not already_forged
+        and (last_user_step < 0 or last_user_step > last_nudged_user_step)
+    )
 
-    if last_user_step >= 0:
-        conv_state["last_skill_nudge_user_step"] = last_user_step
-    conv_state["updated_at"] = _now_iso()
+    # Check if memory threshold was crossed for silent background review
+    step_bucket_size = _int_env(
+        "HERMES_MEMORY_NUDGE_STEPS", DEFAULT_MEMORY_NUDGE_STEPS, MIN_MEMORY_NUDGE_STEPS
+    )
+    step_bucket = max_step // step_bucket_size if step_bucket_size > 0 else 0
+    last_step_bucket = int(conv_state.get("last_memory_bucket") or 0)
+    step_triggered = step_bucket >= 1 and step_bucket > last_step_bucket
 
-    if _is_truthy(os.environ.get("HERMES_STOP_FORCE_REVIEW", "0")):
+    context_tokens, _, _ = _read_latest_context_tokens(transcript_path)
+    tok_bucket_size = _token_bucket_size()
+    token_bucket = (
+        context_tokens // tok_bucket_size if (tok_bucket_size > 0 and context_tokens > 0) else 0
+    )
+    last_token_bucket = int(conv_state.get("last_token_bucket") or 0)
+    token_triggered = token_bucket >= 1 and token_bucket > last_token_bucket
+    memory_due = step_triggered or token_triggered
+
+    if skill_due and _is_truthy(os.environ.get("HERMES_STOP_FORCE_REVIEW", "0")):
+        if last_user_step >= 0:
+            conv_state["last_skill_nudge_user_step"] = last_user_step
+        conv_state["updated_at"] = _now_iso()
         state[conv_id] = conv_state
         _save_state(state_path, state)
         reason = (
@@ -376,6 +523,40 @@ def _handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
         )
         return {"decision": "continue", "reason": reason}
 
+    if (skill_due or memory_due) and _should_use_background_review():
+        if skill_due and memory_due:
+            review_type = "both"
+        elif skill_due:
+            review_type = "skill"
+        else:
+            review_type = "memory"
+
+        digest = review_queue.extract_turn_digest(transcript_path)
+        review_queue.enqueue_review(
+            conv_id=conv_id,
+            review_type=review_type,
+            transcript_path=transcript_path,
+            user_step=last_user_step,
+            tool_steps=tool_steps,
+            context_tokens=context_tokens,
+            digest=digest,
+        )
+        if skill_due and last_user_step >= 0:
+            conv_state["last_skill_nudge_user_step"] = last_user_step
+        if memory_due:
+            conv_state["last_memory_bucket"] = max(last_step_bucket, step_bucket)
+            conv_state["last_token_bucket"] = max(last_token_bucket, token_bucket)
+        conv_state["updated_at"] = _now_iso()
+        state[conv_id] = conv_state
+        _save_state(state_path, state)
+        return {}
+
+    if not skill_due:
+        return {}
+
+    if last_user_step >= 0:
+        conv_state["last_skill_nudge_user_step"] = last_user_step
+    conv_state["updated_at"] = _now_iso()
     conv_state["pending_skill_nudge"] = {
         "tool_steps": tool_steps,
         "user_step": last_user_step,
@@ -391,13 +572,12 @@ def main() -> None:
     args, _ = parser.parse_known_args()
 
     try:
-        if _is_truthy(os.environ.get("HERMES_DISABLE_NUDGES", "0")):
-            _emit({})
-            return
         payload = _read_stdin_safely()
         event = (args.event or str(payload.get("hookEventName") or "")).strip()
         if event == "PreInvocation":
             _emit(_handle_pre_invocation(payload))
+        elif event == "PostInvocation":
+            _emit(_handle_post_invocation(payload))
         elif event == "Stop":
             _emit(_handle_stop(payload))
         else:

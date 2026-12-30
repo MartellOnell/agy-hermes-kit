@@ -3,7 +3,7 @@ name: hermes-automator
 description: Specialist for scheduled cron routines, Telegram/Gmail digests, sidecar installation, and operational automation workflows using Hermes Kit.
 subagent: true
 mainAgent: true
-model: flash
+model: inherit
 commandExecutionPolicy: sandbox
 ---
 

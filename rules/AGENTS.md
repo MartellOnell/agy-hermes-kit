@@ -10,15 +10,15 @@ You have the **Hermes Kit** plugin enabled (Hermes-style two-tier memory: bounde
   - The `SessionStart` hook injects a **frozen snapshot** to protect prompt prefix caching; mid-session edits save immediately to disk and appear in the next conversation.
   - A `PreInvocation` runtime nudge hook (`scripts/runtime_nudge_hook.py`) reminds you at step-count thresholds (`HERMES_MEMORY_NUDGE_STEPS`, default 35) AND real context token thresholds (`HERMES_MEMORY_NUDGE_TOKENS`, default 100k via `input_tokens + cache_read_tokens`) to flush durable facts/lessons into memory before compaction (disable with `HERMES_DISABLE_NUDGES=1`).
 - **Tier 2 — Full-history FTS5 session recall (`session_search`):**
-  - When the user references earlier chats or prior work ("как мы делали раньше", "мы это обсуждали"), call `session_search(query)` to search all local transcripts via SQLite FTS5 with BM25-ranked anchored conversation windows.
+  - When the user references earlier chats or prior work ("как мы делали раньше", "мы это обсуждали"), call `session_search(query, role_filter?, after?, before?, conversation_id?, include_tools?)` to search all local transcripts (including redacted tool-call summaries) via SQLite FTS5 with BM25-ranked anchored conversation windows.
 - **Structured overflow archive (`memory_save` / `memory_update` / `memory_search`):**
   - Store detailed project facts, architectural decisions, and pitfalls that don't fit inside `MEMORY.md` / `USER.md`.
 - **Never store secrets or unsafe instructions:** The store enforces guards blocking tokens, API keys, private keys, and prompt-injection markers.
 
 ## 2. Self-Improving Skill Loop
-- After solving a non-trivial, multi-step, or repeatable problem, capture or refine it as a reusable `SKILL.md` using the **`skill_manage`** MCP tool (`list`, `read`, `create`, `patch`, `touch`, `archive`, `restore`, `sweep`, `delete`) and the **`skill-forge`** skill.
+- After solving a non-trivial, multi-step, or repeatable problem, capture or refine it as a reusable `SKILL.md` using the **`skill_manage`** MCP tool (`list`, `read`, `create`, `patch`, `touch`, `archive`, `restore`, `sweep`, `delete`, `write_file`, `remove_file`) and the **`skill-forge`** skill.
 - Global user-forged skills live in `~/.gemini/config/skills/` (workspace skills in `<workspace>/.agents/skills/`), never overwriting bundled plugin skills.
-- A `Stop` hook queues a lightweight skill-forge nudge after complex multi-tool turns so repeatable workflows are captured on the next turn without disrupting the user.
+- A `Stop` hook routes complex turns to an **async background review queue** (`scripts/review_queue.py`) processed silently by `hermes-cron-daemon` when alive (`HERMES_BACKGROUND_REVIEW=auto|on|off`), with automatic fallback to a lightweight next-turn `PreInvocation` nudge when the daemon is offline.
 
 ## 3. Parallel Specialist Delegation
 - Delegate cleanly separable workstreams via `invoke_subagent`:
@@ -29,3 +29,15 @@ You have the **Hermes Kit** plugin enabled (Hermes-style two-tier memory: bounde
 ## 4. Automations & Messaging
 - Stay 100% within Antigravity's native interfaces (`builtin: "schedule"`, `agentapi`, or unmodified `agy -p --sandbox`) via **`hermes-routines`** and **`telegram-gateway`**.
 - Use **`cron_manage`** (`list`, `add`, `update`, `pause`, `resume`, `remove`, `run_now`) to manage dynamic recurring jobs executed by the one-time approved `hermes-cron-daemon` sidecar.
+
+## 5. Multi-Backend Execution (`exec_backend`)
+- When the user wants isolated builds, remote execution, or cloud/HPC sandboxes, use **`exec_backend`** (`status`, `list_profiles`, `configure`, `remove_profile`, `set_default`, `set_auto_route`, `start`, `run`, `upload`, `download`, `stop`, `list_sessions`) and the **`hermes-backends`** skill.
+- Supports all 6 Hermes backends: `local`, hardened `docker`, `ssh` (ControlMaster), `modal` (serverless GPU/CPU), `daytona` (REST/Toolbox API or SDK), and `singularity` (Apptainer/Singularity HPC).
+- `set_auto_route` transparently routes `run_command` through the active non-local backend via `PreToolUse` `overwrite`.
+- Never store raw API keys or private key contents inside profile configs (use `api_key_env` and `identity_file` paths only).
+
+## 6. External Agent Loop Controls (`hooks.json`)
+- `PreInvocation` / `PostInvocation` support real `/stop` termination and **mid-loop steering** (`scripts/loop_control.py`).
+- `PreToolUse` (`run_command`) runs the **Smart Safety Gate** (`deny` catastrophic wipes/fork bombs/mkfs/dd; `force_ask` pipe-to-shell, force push, chmod 777, sensitive exfil) and transparent backend auto-routing.
+- `PostToolUse` auto-tracks `SKILL.md` freshness on `read_file` and detects stuck error loops (3 identical consecutive failures trigger `<hermes_loop_breaker>`).
+- Emergency `Stop` flushes digests to the background review queue on `MAX_TOKEN_BUDGET_EXCEEDED` / `MAX_INVOCATIONS`.

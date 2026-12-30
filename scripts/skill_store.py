@@ -46,6 +46,8 @@ VALID_ACTIONS = {
     "restore",
     "sweep",
     "delete",
+    "write_file",
+    "remove_file",
 }
 
 
@@ -122,6 +124,37 @@ def _validate_skill_name(name: str) -> str:
             f"Invalid skill name {name!r}: must match ^[a-z0-9][a-z0-9-]{{0,63}}$."
         )
     return clean
+
+
+def _validate_relative_skill_file(file_path: str) -> str:
+    raw = (file_path or "").replace("\\", "/")
+    if not raw.strip():
+        raise ValueError("file_path must not be empty.")
+    if "\x00" in raw:
+        raise ValueError("file_path contains invalid null byte.")
+    stripped = raw.strip()
+    if stripped.startswith("/") or stripped.startswith("~") or re.match(r"^[A-Za-z]:", stripped):
+        raise ValueError(f"Invalid file_path {file_path!r}: must be relative to the skill directory.")
+    segments = [seg for seg in stripped.split("/") if seg and seg != "."]
+    if not segments:
+        raise ValueError(f"Invalid file_path {file_path!r}.")
+    for seg in segments:
+        if seg == ".." or seg.startswith("."):
+            raise ValueError(
+                f"Invalid file_path {file_path!r}: parent traversal and hidden segments are forbidden."
+            )
+    rel = os.path.join(*segments)
+    if len(segments) == 1 and segments[0].lower() == "skill.md":
+        raise ValueError("Use action='create' or action='patch' to modify SKILL.md.")
+    return rel
+
+
+def _resolve_inside_dir(base_dir: str, rel_path: str) -> str:
+    real_base = os.path.realpath(base_dir)
+    candidate = os.path.realpath(os.path.join(real_base, rel_path))
+    if candidate == real_base or not candidate.startswith(real_base + os.sep):
+        raise ValueError(f"Resolved path escapes skill directory: {rel_path!r}")
+    return candidate
 
 
 def _parse_frontmatter(content: str) -> tuple[dict[str, str], str, str]:
@@ -383,6 +416,8 @@ def manage_skill(
     old_text: str = "",
     new_text: str = "",
     append_text: str = "",
+    file_path: str = "",
+    file_content: str = "",
     overwrite: bool = False,
     include_archived: bool = False,
     stale_days: int = DEFAULT_STALE_DAYS,
@@ -515,6 +550,30 @@ def manage_skill(
                 is_archived = True
             else:
                 raise ValueError(f"Skill {safe_name!r} not found in {skills_root}.")
+        if file_path and file_path.strip():
+            rel_file = _validate_relative_skill_file(file_path)
+            abs_file = _resolve_inside_dir(target_dir, rel_file)
+            if not os.path.isfile(abs_file):
+                raise ValueError(
+                    f"Supporting file {rel_file!r} not found in skill {safe_name!r}."
+                )
+            with open(abs_file, "r", encoding="utf-8", errors="replace") as fh:
+                raw_file = fh.read()
+            entry = _get_entry(meta, skills_root, safe_name)
+            entry["last_used_at"] = now_iso
+            entry["use_count"] = int(entry.get("use_count") or 0) + 1
+            _set_entry(meta, skills_root, safe_name, entry)
+            _save_meta(mpath, meta)
+            return {
+                "ok": True,
+                "action": "read",
+                "name": safe_name,
+                "file_path": rel_file.replace(os.sep, "/"),
+                "path": abs_file,
+                "archived": is_archived,
+                "use_count": entry["use_count"],
+                "content": raw_file,
+            }
         with open(target_md, "r", encoding="utf-8", errors="replace") as fh:
             raw = fh.read()
         sibling_files: list[str] = []
@@ -646,6 +705,61 @@ def manage_skill(
             "action": "restore",
             "name": safe_name,
             "path": skill_md,
+        }
+
+    if act == "write_file":
+        if not os.path.isfile(skill_md):
+            raise ValueError(f"Active skill {safe_name!r} not found at {skill_md}.")
+        rel_file = _validate_relative_skill_file(file_path)
+        if not isinstance(file_content, str) or not file_content.strip():
+            raise ValueError("file_content must be a non-empty string for action='write_file'.")
+        memory_store._validate_safe_memory_text(file_content)
+        abs_file = _resolve_inside_dir(skill_dir, rel_file)
+        existed = os.path.exists(abs_file)
+        _atomic_write_text(abs_file, file_content)
+        entry = _get_entry(meta, skills_root, safe_name)
+        entry.setdefault("created_at", now_iso)
+        entry["updated_at"] = now_iso
+        entry["last_used_at"] = now_iso
+        _set_entry(meta, skills_root, safe_name, entry)
+        _save_meta(mpath, meta)
+        return {
+            "ok": True,
+            "action": "write_file",
+            "name": safe_name,
+            "file_path": rel_file.replace(os.sep, "/"),
+            "path": abs_file,
+            "overwritten": existed,
+            "bytes": len(file_content.encode("utf-8")),
+        }
+
+    if act == "remove_file":
+        if not os.path.isdir(skill_dir):
+            raise ValueError(f"Active skill {safe_name!r} not found at {skill_dir}.")
+        rel_file = _validate_relative_skill_file(file_path)
+        abs_file = _resolve_inside_dir(skill_dir, rel_file)
+        existed = os.path.isfile(abs_file)
+        if existed:
+            os.remove(abs_file)
+            real_skill_dir = os.path.realpath(skill_dir)
+            parent = os.path.dirname(abs_file)
+            while parent.startswith(real_skill_dir + os.sep):
+                try:
+                    os.rmdir(parent)
+                except OSError:
+                    break
+                parent = os.path.dirname(parent)
+            entry = _get_entry(meta, skills_root, safe_name)
+            entry.setdefault("created_at", now_iso)
+            entry["updated_at"] = now_iso
+            _set_entry(meta, skills_root, safe_name, entry)
+            _save_meta(mpath, meta)
+        return {
+            "ok": True,
+            "action": "remove_file",
+            "name": safe_name,
+            "file_path": rel_file.replace(os.sep, "/"),
+            "removed": existed,
         }
 
     # act == "delete"

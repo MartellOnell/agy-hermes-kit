@@ -20,7 +20,8 @@ Choose the scheduling mode that best fits — 100% ToS-compliant, executing only
     ```
   - Enable **Hermes Cron Daemon** in Antigravity App -> **Automations** (optional: provide `TELEGRAM_BOT_TOKEN` and `TELEGRAM_DEFAULT_CHAT_ID` to deliver job outputs straight to Telegram).
   - Manage jobs anytime with `cron_manage(action="add"|"list"|"update"|"pause"|"resume"|"remove"|"run_now", ...)`.
-  - Supports `CRON_TZ=<UTC|UTC+6|IANA>` prefixes and `@hourly` / `@daily` / `@weekly` / `@monthly` shorthands.
+  - Supports `CRON_TZ=<UTC|UTC+6|IANA>` prefixes, `@hourly` / `@daily` / `@weekly` / `@monthly` shorthands, **one-shot jobs** via `run_at` (ISO-8601 or `+30m`/`+2h`/`+1d`, optional `delete_after_run`), and **catch-up** for missed slots (`catch_up=true`, `catch_up_window_m=60`).
+  - Also executes silent asynchronous **background memory/skill reviews** queued by `runtime_nudge_hook.py` (uses `HERMES_REVIEW_MODEL=gemini-helium-high`, guarded by `<hermes_background_review>` marker) and waits for real `agentapi` completion status (`HERMES_CRON_WAIT_FOR_COMPLETION=1`).
   - Diagnostics: `python3 ~/.gemini/config/plugins/agy-hermes-kit/scripts/cron_daemon.py --check`.
 - **Mode B — Standalone per-routine native `builtin: "schedule"` sidecar**:
   - Good for isolated routines that need their own dedicated `access_grants`:

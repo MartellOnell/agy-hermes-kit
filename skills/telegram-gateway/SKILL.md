@@ -18,12 +18,14 @@ description: >-
 - Bot tokens are redacted from error messages and stderr logs (including media download failures).
 - Supported bot commands:
   - `/start`, `/help` — show usage.
-  - `/model [name]` — show or switch the model for this chat (default: `gemini-helium-high`; aliases: `helium`, `helium-med`, `helium-low`, `neon`, `hydrogen`, `flash`, `pro`, or any exact model ID).
+  - `/model [name]` — show or switch the model for this chat (default: `gemini-helium-high`; aliases: `helium`, `helium-med`, `helium-low`, `neon`, `pro`, or any exact model ID; any `hydrogen`/`flash` input maps to `gemini-helium-high`).
   - `/new`, `/reset` — reset the mapped Antigravity conversation ID for that chat (next message starts a fresh conversation).
   - `/sessions`, `/switch <idx|conv_id>` — list recent conversations for this chat and switch the active conversation by 1-based index or ID/prefix.
   - `/retry` — re-execute the last prompt sent in this chat.
   - `/cron [list | pause <id> | resume <id> | run <id> | remove <id>]` — inspect and control dynamic jobs managed by `cron_manage` / `hermes-cron-daemon`.
-  - `/stop` — non-blocking stop: cancels any buffered debounce messages, aborts waiting on `transcript_full.jsonl`, or terminates a running `agy` subprocess immediately.
+  - `/backend [status | list | use <profile> | autoroute on|off]` — inspect backends, switch default profile, or toggle transparent `run_command` auto-routing.
+  - `/rollover` — flush durable memory and transparently roll over the active chat into a fresh conversation seeded with a concise handoff summary.
+  - `/stop` — real cancel + non-blocking stop: writes a cancel flag consumed by `PreInvocation`/`PostInvocation` (`terminationBehavior: "terminate"`), cancels any buffered debounce messages, aborts waiting on `transcript_full.jsonl`, or terminates a running `agy` subprocess immediately.
   - `/status` — display active backend (`agentapi` or `agy`), active model, mapped conversation ID, debounce window, progress update flag, and whether a task is currently running.
 
 ## Runtime Features & Env Vars
@@ -33,8 +35,14 @@ description: >-
   - `TELEGRAM_MAX_DEBOUNCE_S` (default `8.0`)
 - **Rich message inputs**: supports `caption`, `reply_to_message` quote context, and downloads `photo` (largest size), `document`, `voice`, and `audio` attachments (up to 20 MB) into `<data_dir>/telegram_media/`. Downloaded `voice`/`audio` attachments include a hint to transcribe/listen via native `read_file`.
 - **Early error/cancel exit**: detects `CANCELED` and `ERROR_MESSAGE` / `status == "ERROR"` entries in `transcript_full.jsonl` with a short grace window (3s for terminal errors, 15s for retryable attempts) and resets cleanly if a newer recovery step appears.
-- **Live progress status message**: during multi-tool runs, posts a single temporary message (`⏳ Выполняю задачу...`) updated via `editMessageText` and deleted automatically when the final answer arrives.
+- **Persistent polling offset**: saved atomically to `<data_dir>/telegram_offset.json` so restarts never replay old updates.
+- **Forum topics (`message_thread_id`)**: each topic in a supergroup gets an isolated conversation session, model override, history, debounce buffer, and active-run slot (`chat_id:thread_id`).
+- **Outbound media/files**: lines formatted as `MEDIA:<path>` or `[send_file:<path>]` are extracted and sent via `sendPhoto`/`sendVoice`/`sendAudio`/`sendDocument` (pure stdlib multipart upload; blocks `.ssh`/`.aws`/`.gnupg`/`.kube`, `.env*`, `config.json`, `*.pem`/`*.key` and files > 20 MB). Disable with `TELEGRAM_OUTBOUND_MEDIA=0`.
+- **Live progress status message**: during multi-tool runs, posts a single temporary message (`⏳ Выполняю задачу...`) updated via `editMessageText` (with optional intermediate text preview) and deleted automatically when the final answer arrives.
   - `TELEGRAM_PROGRESS_UPDATES` (default `1`, set `0` to disable)
+  - `TELEGRAM_STREAM_PREVIEW` (default `1`, set `0` to disable intermediate text snippet)
+- **Mid-loop steering**: non-command messages sent while a turn is actively running are pushed to `loop_control` and injected into the active loop on the next `PreInvocation`/`PostInvocation` as a `userMessage` (`TELEGRAM_MID_LOOP_STEERING`, default `1`).
+- **External context rollover**: automatically triggers a memory flush + handoff into a fresh session once context exceeds `TELEGRAM_ROLLOVER_TOKENS` (default `220000`, set `0` to disable), or manually via `/rollover`.
 - **Other optional env vars**: `ANTIGRAVITY_MODEL` (default `gemini-helium-high`), `REPLY_TIMEOUT_S` (default `300`), `BRIDGE_BACKEND` (`agentapi` or `agy`).
 
 ## Setup Steps

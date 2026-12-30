@@ -132,15 +132,16 @@ def cmd_cron_daemon(args: argparse.Namespace) -> int:
     config: dict[str, Any] = {
         "display_name": "Hermes Cron Daemon",
         "description": (
-            "One-time approved dynamic cron scheduler daemon for AGY Hermes Kit. "
-            "Executes jobs managed via `cron_manage` MCP or `/cron` Telegram command "
-            "using unmodified agentapi/agy."
+            "One-time approved dynamic cron scheduler & silent background review daemon "
+            "for AGY Hermes Kit. Executes jobs managed via `cron_manage` MCP or `/cron` "
+            "Telegram command and async memory/skill review passes using unmodified agentapi/agy."
         ),
         "command": PYTHON_BIN,
         "args": [CRON_DAEMON_SCRIPT],
         "restart_policy": "on-failure",
         "env": {
             "ANTIGRAVITY_MODEL": "gemini-helium-high",
+            "HERMES_REVIEW_MODEL": "gemini-helium-high",
             "HERMES_CRON_POLL_S": "20",
             "TELEGRAM_BOT_TOKEN": "${TELEGRAM_BOT_TOKEN}",
             "TELEGRAM_DEFAULT_CHAT_ID": "${TELEGRAM_DEFAULT_CHAT_ID}",

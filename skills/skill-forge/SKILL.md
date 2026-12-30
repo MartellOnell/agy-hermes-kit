@@ -17,7 +17,8 @@ Turn battle-tested solutions into concise, discoverable Antigravity skills so fu
 Use `skill_manage` from `agy-hermes-kit-memory` as the primary lifecycle tool:
 
 - `list` — inspect active skills with freshness telemetry (`active`, `stale` >= 14d, `archive_candidate` >= 30d, `archived`).
-- `read` — read a skill's `SKILL.md` (and sibling files); automatically bumps `use_count` and `last_used_at`.
+- `read` — read a skill's `SKILL.md` (or a supporting file via `file_path`); automatically bumps `use_count` and `last_used_at`.
+- `write_file` / `remove_file` — create, overwrite, or delete supporting files (e.g. `references/api.md`, `scripts/check.py`) inside an active skill directory (blocks traversal, hidden paths, `SKILL.md`, secrets, and prompt injections).
 - `create` — create a new skill (validates lowercase `kebab-case`, YAML frontmatter, secrets, and prompt-injection markers).
 - `patch` — update an existing skill via unique `old_text`/`new_text`, `append_text`, or updated `description`.
 - `touch` — record skill usage without reading full content.

@@ -36,6 +36,7 @@ DEFAULT_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity/brain")
 MEMORY_CHAR_LIMIT = 2200
 USER_CHAR_LIMIT = 1375
 MAX_INDEXED_MESSAGE_CHARS = 4000
+TRANSCRIPT_PARSER_VERSION = 2
 
 CURATED_TARGETS: dict[str, tuple[str, int]] = {
     "memory": ("MEMORY.md", MEMORY_CHAR_LIMIT),
@@ -120,7 +121,8 @@ CREATE TABLE IF NOT EXISTS indexed_sessions (
     size INTEGER NOT NULL,
     started_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT '',
-    message_count INTEGER NOT NULL DEFAULT 0
+    message_count INTEGER NOT NULL DEFAULT 0,
+    parser_version INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS session_messages (
@@ -218,6 +220,15 @@ def _normalize_tags(tags: Any) -> str:
     return ", ".join(seen)
 
 
+def redact_secrets(text: str) -> str:
+    cleaned = str(text or "")
+    if not cleaned:
+        return ""
+    for _, pattern in _SECRET_PATTERNS:
+        cleaned = pattern.sub("<REDACTED_SECRET>", cleaned)
+    return cleaned
+
+
 def _validate_safe_memory_text(text: str) -> None:
     if not text:
         return
@@ -258,6 +269,15 @@ def connect(db_path: Optional[str] = None) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.executescript(_SCHEMA_SQL)
+    cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(indexed_sessions)").fetchall()
+    }
+    if "parser_version" not in cols:
+        conn.execute(
+            "ALTER TABLE indexed_sessions ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 1"
+        )
+        conn.commit()
     return conn
 
 
@@ -881,6 +901,42 @@ def _make_snippet(text: str, terms: list[str], max_len: int = 350) -> str:
     return snippet
 
 
+def _summarize_tool_calls(tool_calls: Any, max_chars: int = 1200) -> str:
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return ""
+    rendered_calls: list[str] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        tc_name = str(tc.get("name") or "tool").strip() or "tool"
+        args = tc.get("args")
+        arg_parts: list[str] = []
+        if isinstance(args, dict):
+            for k, v in args.items():
+                if isinstance(v, str):
+                    val = re.sub(r"\s+", " ", v.strip())
+                    if len(val) > 100:
+                        val = val[:99].rstrip() + "…"
+                    arg_parts.append(f'{k}="{val}"')
+                elif isinstance(v, (int, float, bool)) or v is None:
+                    arg_parts.append(f"{k}={v}")
+                else:
+                    s = json.dumps(v, ensure_ascii=False)
+                    if len(s) > 100:
+                        s = s[:99].rstrip() + "…"
+                    arg_parts.append(f"{k}={s}")
+        if arg_parts:
+            rendered_calls.append(f"{tc_name}({', '.join(arg_parts)})")
+        else:
+            rendered_calls.append(f"{tc_name}()")
+        summary = f"[tools: {'; '.join(rendered_calls)}]"
+        if len(summary) >= max_chars:
+            return redact_secrets(summary[: max_chars - 1].rstrip() + "…]")
+    if not rendered_calls:
+        return ""
+    return redact_secrets(f"[tools: {'; '.join(rendered_calls)}]")
+
+
 def _parse_transcript_for_index(path: str) -> tuple[list[tuple[int, str, str, str, str]], str, str]:
     rows: list[tuple[int, str, str, str, str]] = []
     started_at = ""
@@ -900,13 +956,25 @@ def _parse_transcript_for_index(path: str) -> tuple[list[tuple[int, str, str, st
             msg_type = str(entry.get("type", ""))
             if msg_type == "USER_INPUT":
                 role = "user"
+                text = _extract_entry_text(entry)
             elif msg_type == "PLANNER_RESPONSE":
-                role = "assistant"
+                text = _extract_entry_text(entry)
+                tools_str = _summarize_tool_calls(entry.get("tool_calls"))
+                if text and tools_str:
+                    role = "assistant"
+                    text = f"{text}\n{tools_str}"
+                elif text:
+                    role = "assistant"
+                elif tools_str:
+                    role = "tool"
+                    text = tools_str
+                else:
+                    continue
             else:
                 continue
-            text = _extract_entry_text(entry)
             if not text:
                 continue
+            text = redact_secrets(text)
             if len(text) > MAX_INDEXED_MESSAGE_CHARS:
                 text = text[:MAX_INDEXED_MESSAGE_CHARS]
             step_idx = entry.get("step_index")
@@ -932,10 +1000,14 @@ def sync_sessions(
     conn = connect(db_path)
     try:
         existing_rows = conn.execute(
-            "SELECT conversation_id, mtime, size FROM indexed_sessions"
+            "SELECT conversation_id, mtime, size, parser_version FROM indexed_sessions"
         ).fetchall()
         existing = {
-            str(r["conversation_id"]): (float(r["mtime"]), int(r["size"]))
+            str(r["conversation_id"]): (
+                float(r["mtime"]),
+                int(r["size"]),
+                int(r["parser_version"] if r["parser_version"] is not None else 1),
+            )
             for r in existing_rows
         }
 
@@ -955,7 +1027,12 @@ def sync_sessions(
             except OSError:
                 continue
             prev = existing.get(conv_id)
-            if prev and prev[0] == st.st_mtime and prev[1] == st.st_size:
+            if (
+                prev
+                and prev[0] == st.st_mtime
+                and prev[1] == st.st_size
+                and prev[2] >= TRANSCRIPT_PARSER_VERSION
+            ):
                 skipped += 1
                 continue
 
@@ -982,17 +1059,27 @@ def sync_sessions(
             conn.execute(
                 """
                 INSERT INTO indexed_sessions
-                    (conversation_id, file_path, mtime, size, started_at, updated_at, message_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (conversation_id, file_path, mtime, size, started_at, updated_at, message_count, parser_version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(conversation_id) DO UPDATE SET
                     file_path = excluded.file_path,
                     mtime = excluded.mtime,
                     size = excluded.size,
                     started_at = excluded.started_at,
                     updated_at = excluded.updated_at,
-                    message_count = excluded.message_count
+                    message_count = excluded.message_count,
+                    parser_version = excluded.parser_version
                 """,
-                (conv_id, path, st.st_mtime, st.st_size, started_at, updated_at, len(msgs)),
+                (
+                    conv_id,
+                    path,
+                    st.st_mtime,
+                    st.st_size,
+                    started_at,
+                    updated_at,
+                    len(msgs),
+                    TRANSCRIPT_PARSER_VERSION,
+                ),
             )
             indexed += 1
 
@@ -1022,24 +1109,53 @@ def sync_sessions(
         conn.close()
 
 
+def _normalize_before_bound(value: Optional[str]) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        return f"{raw}T23:59:59Z"
+    return raw
+
+
 def _query_session_hits(
     conn: sqlite3.Connection,
     raw_query: str,
     tokens: list[str],
     role_filter: Optional[str],
     fetch_limit: int,
+    after: Optional[str] = None,
+    before: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    include_tools: bool = True,
 ) -> list[sqlite3.Row]:
     clean_role = (role_filter or "").strip().lower()
-    if clean_role not in ("user", "assistant"):
+    if clean_role not in ("user", "assistant", "tool"):
         clean_role = ""
+    clean_after = (after or "").strip()
+    clean_before = _normalize_before_bound(before)
+    clean_conv = (conversation_id or "").strip()
+
+    extra_where: list[str] = []
+    extra_params: list[Any] = []
+    if clean_role:
+        extra_where.append("sm.role = ?")
+        extra_params.append(clean_role)
+    elif not include_tools:
+        extra_where.append("sm.role != 'tool'")
+    if clean_conv:
+        extra_where.append("sm.conversation_id = ?")
+        extra_params.append(clean_conv)
+    if clean_after:
+        extra_where.append("sm.created_at >= ?")
+        extra_params.append(clean_after)
+    if clean_before:
+        extra_where.append("sm.created_at <= ?")
+        extra_params.append(clean_before)
 
     def _run_fts(expr: str) -> list[sqlite3.Row]:
-        where = ["session_messages_fts MATCH ?"]
-        params: list[Any] = [expr]
-        if clean_role:
-            where.append("sm.role = ?")
-            params.append(clean_role)
-        params.append(fetch_limit)
+        where = ["session_messages_fts MATCH ?"] + extra_where
+        params: list[Any] = [expr] + extra_params + [fetch_limit]
         sql = f"""
             SELECT sm.id, sm.conversation_id, sm.step_index, sm.role, sm.msg_type,
                    sm.created_at, sm.content,
@@ -1067,11 +1183,8 @@ def _query_session_hits(
             pass
 
     # Fallback: SQL LIKE
-    where = []
-    params: list[Any] = []
-    if clean_role:
-        where.append("sm.role = ?")
-        params.append(clean_role)
+    where = list(extra_where)
+    params: list[Any] = list(extra_params)
     terms = tokens if tokens else ([raw_query] if raw_query else [])
     if terms:
         clauses = []
@@ -1102,6 +1215,10 @@ def session_search(
     role_filter: Optional[str] = None,
     limit: int = 5,
     context_window: int = 2,
+    after: Optional[str] = None,
+    before: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    include_tools: bool = True,
     brain_dir: Optional[str] = None,
     db_path: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -1123,7 +1240,15 @@ def session_search(
     conn = connect(db_path)
     try:
         hits = _query_session_hits(
-            conn, raw, tokens, role_filter=role_filter, fetch_limit=max(100, safe_limit * 20)
+            conn,
+            raw,
+            tokens,
+            role_filter=role_filter,
+            fetch_limit=max(100, safe_limit * 20),
+            after=after,
+            before=before,
+            conversation_id=conversation_id,
+            include_tools=include_tools,
         )
 
         grouped: dict[str, dict[str, Any]] = {}

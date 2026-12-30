@@ -13,11 +13,12 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import cron_store  # noqa: E402
+import exec_backends  # noqa: E402
 import memory_store  # noqa: E402
 import skill_store  # noqa: E402
 
 SERVER_NAME = "agy-hermes-kit-memory"
-SERVER_VERSION = "2.2.0"
+SERVER_VERSION = "2.5.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -85,8 +86,25 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "role_filter": {
                     "type": "string",
-                    "enum": ["user", "assistant"],
-                    "description": "Optional role filter.",
+                    "enum": ["user", "assistant", "tool"],
+                    "description": "Optional role filter ('user', 'assistant', or 'tool').",
+                },
+                "after": {
+                    "type": "string",
+                    "description": "Optional lower ISO date/datetime bound (e.g. '2026-12-01').",
+                },
+                "before": {
+                    "type": "string",
+                    "description": "Optional upper ISO date/datetime bound (e.g. '2026-12-31').",
+                },
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Optional exact conversation ID filter.",
+                },
+                "include_tools": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Include pure tool-call steps in results (defaults true).",
                 },
                 "limit": {
                     "type": "integer",
@@ -263,7 +281,8 @@ TOOLS: list[dict[str, Any]] = [
             "Hermes-style self-improving skill manager for user-owned SKILL.md directories "
             "(defaults to ~/.gemini/config/skills/ so plugin updates never overwrite them; "
             "or <workspace>/.agents/skills/ with scope='workspace'). Supports list, read, "
-            "create, patch, touch, archive, restore, sweep (stale >=14d, archive >=30d), and delete. "
+            "create, patch, touch, archive, restore, sweep (stale >=14d, archive >=30d), delete, "
+            "write_file, and remove_file (for supporting files like references/ or scripts/). "
             "Validates kebab-case names, YAML frontmatter, secrets, and prompt injections."
         ),
         "inputSchema": {
@@ -281,6 +300,8 @@ TOOLS: list[dict[str, Any]] = [
                         "restore",
                         "sweep",
                         "delete",
+                        "write_file",
+                        "remove_file",
                     ],
                     "description": "Lifecycle action to perform.",
                 },
@@ -321,6 +342,14 @@ TOOLS: list[dict[str, Any]] = [
                 "append_text": {
                     "type": "string",
                     "description": "Markdown section to append during patch.",
+                },
+                "file_path": {
+                    "type": "string",
+                    "description": "Relative path inside the skill folder (e.g. 'references/api.md' or 'scripts/check.py') for read/write_file/remove_file.",
+                },
+                "file_content": {
+                    "type": "string",
+                    "description": "UTF-8 text content for action='write_file' (secrets and injections rejected).",
                 },
                 "overwrite": {
                     "type": "boolean",
@@ -397,6 +426,126 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Optional enabled flag (defaults true on add).",
                 },
+                "run_at": {
+                    "type": "string",
+                    "description": "Optional one-shot run time: ISO-8601 datetime or relative duration (+30m, +2h, +1d).",
+                },
+                "one_shot": {
+                    "type": "boolean",
+                    "description": "If true, disables (or deletes) the job after its first scheduled run.",
+                },
+                "delete_after_run": {
+                    "type": "boolean",
+                    "description": "If true on a one_shot job, removes it automatically after execution.",
+                },
+                "catch_up": {
+                    "type": "boolean",
+                    "description": "If true, executes the latest missed scheduled slot after downtime within catch_up_window_m.",
+                },
+                "catch_up_window_m": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1440,
+                    "default": 60,
+                    "description": "Lookback window in minutes for catch_up (default 60, max 1440).",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "exec_backend",
+        "description": (
+            "Hermes-style 6 execution backends manager & runner: local, docker (hardened), "
+            "ssh (ControlMaster multiplexing), modal (serverless GPU/CPU SDK), daytona "
+            "(cloud sandbox REST/Toolbox API or SDK), and singularity (Apptainer/Singularity HPC). "
+            "Supports status, list_profiles, configure, remove_profile, set_default, start, run, "
+            "upload, download, stop, and list_sessions. Never stores raw API keys in config — "
+            "use api_key_env or identity_file paths."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "status",
+                        "list_profiles",
+                        "configure",
+                        "remove_profile",
+                        "set_default",
+                        "set_auto_route",
+                        "start",
+                        "run",
+                        "upload",
+                        "download",
+                        "stop",
+                        "list_sessions",
+                    ],
+                    "description": "Execution backend action to perform.",
+                },
+                "profile": {
+                    "type": "string",
+                    "description": "Named backend profile (lowercase slug, e.g. 'local', 'docker-py', 'vps-prod').",
+                },
+                "backend": {
+                    "type": "string",
+                    "enum": ["local", "docker", "ssh", "modal", "daytona", "singularity"],
+                    "description": "Backend driver type (used with configure or to select a matching profile).",
+                },
+                "config": {
+                    "type": "object",
+                    "description": "Backend configuration object for action='configure' (no raw secrets).",
+                },
+                "command": {
+                    "type": "string",
+                    "description": "Shell command to execute for action='run'.",
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Persistent session identifier for start/run/upload/download/stop.",
+                },
+                "workdir": {
+                    "type": "string",
+                    "description": "Optional working directory override for action='run'.",
+                },
+                "env": {
+                    "type": "object",
+                    "description": "Optional environment variables mapping for action='run'.",
+                },
+                "timeout_s": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1800,
+                    "default": 120,
+                    "description": "Command/operation timeout in seconds (1..1800).",
+                },
+                "persistent": {
+                    "type": "boolean",
+                    "description": "Override whether action='run' uses a persistent sandbox session.",
+                },
+                "local_path": {
+                    "type": "string",
+                    "description": "Local file path for upload/download.",
+                },
+                "remote_path": {
+                    "type": "string",
+                    "description": "Remote/container file path for upload/download.",
+                },
+                "set_default": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set configured profile as default during action='configure'.",
+                },
+                "all_sessions": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Stop all tracked sessions when action='stop'.",
+                },
+                "enabled": {
+                    "type": "boolean",
+                    "description": "Enable/disable transparent run_command auto-routing for action='set_auto_route'.",
+                },
             },
             "required": ["action"],
         },
@@ -430,6 +579,10 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             role_filter=args.get("role_filter"),
             limit=args.get("limit", 5),
             context_window=args.get("context_window", 2),
+            after=args.get("after"),
+            before=args.get("before"),
+            conversation_id=args.get("conversation_id"),
+            include_tools=bool(args.get("include_tools", True)),
         )
     if name == "memory_save":
         return memory_store.save_memory(
@@ -495,6 +648,8 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             old_text=args.get("old_text", ""),
             new_text=args.get("new_text", ""),
             append_text=args.get("append_text", ""),
+            file_path=args.get("file_path", ""),
+            file_content=args.get("file_content", ""),
             overwrite=bool(args.get("overwrite", False)),
             include_archived=bool(args.get("include_archived", False)),
             stale_days=args.get("stale_days", 14),
@@ -510,6 +665,29 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             prompt=args.get("prompt", ""),
             model=args.get("model"),
             notify_telegram_chat_id=args.get("notify_telegram_chat_id"),
+            enabled=args.get("enabled"),
+            run_at=args.get("run_at"),
+            one_shot=args.get("one_shot"),
+            delete_after_run=args.get("delete_after_run"),
+            catch_up=args.get("catch_up"),
+            catch_up_window_m=args.get("catch_up_window_m"),
+        )
+    if name == "exec_backend":
+        return exec_backends.manage_exec_backend(
+            action=args.get("action", ""),
+            profile=args.get("profile", ""),
+            backend=args.get("backend", ""),
+            config=args.get("config"),
+            command=args.get("command", ""),
+            session_id=args.get("session_id", ""),
+            workdir=args.get("workdir", ""),
+            env=args.get("env"),
+            timeout_s=args.get("timeout_s", 120),
+            persistent=args.get("persistent"),
+            local_path=args.get("local_path", ""),
+            remote_path=args.get("remote_path", ""),
+            set_default=bool(args.get("set_default", False)),
+            all_sessions=bool(args.get("all_sessions", False)),
             enabled=args.get("enabled"),
         )
     raise KeyError(f"Unknown tool: {name}")

@@ -55,6 +55,56 @@ def _now_iso() -> str:
     return _now_utc().isoformat()
 
 
+def _parse_iso_utc(value: str) -> Optional[dt.datetime]:
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_run_at(value: str, now: dt.datetime) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        raise ValueError("run_at must not be empty.")
+    rel = re.fullmatch(r"\+(\d+)\s*([mhd])", raw, flags=re.I)
+    if rel:
+        amount = int(rel.group(1))
+        if amount <= 0:
+            raise ValueError(f"Invalid relative run_at {value!r}: duration must be > 0.")
+        unit = rel.group(2).lower()
+        if unit == "m":
+            target = now + dt.timedelta(minutes=amount)
+        elif unit == "h":
+            target = now + dt.timedelta(hours=amount)
+        else:
+            target = now + dt.timedelta(days=amount)
+        return target.astimezone(dt.timezone.utc).replace(microsecond=0).isoformat()
+    parsed = _parse_iso_utc(raw)
+    if parsed is None:
+        raise ValueError(
+            f"Invalid run_at {value!r}: expected ISO-8601 datetime or relative duration (+30m, +2h, +1d)."
+        )
+    return parsed.replace(microsecond=0).isoformat()
+
+
+def _clamp_catch_up_window(val: Any) -> int:
+    if val is None or val == "":
+        return 60
+    try:
+        num = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid catch_up_window_m {val!r}: expected integer minutes.") from exc
+    return max(1, min(1440, num))
+
+
 def _validate_slug(raw: str) -> str:
     clean = (raw or "").strip().lower()
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", clean):
@@ -295,7 +345,17 @@ def _save_jobs(path: str, jobs: list[dict[str, Any]]) -> None:
 
 def _enrich_job(job: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
     out = dict(job)
-    if out.get("enabled", True):
+    out.setdefault("run_at", "")
+    out.setdefault("one_shot", False)
+    out.setdefault("delete_after_run", False)
+    out.setdefault("catch_up", False)
+    out.setdefault("catch_up_window_m", 60)
+    out.setdefault("last_reply_preview", "")
+    if not out.get("enabled", True):
+        out["next_run_at"] = ""
+    elif out.get("run_at") and not out.get("last_run_at"):
+        out["next_run_at"] = str(out["run_at"])
+    elif out.get("cron"):
         try:
             nxt = next_run_time(str(out.get("cron") or ""), after=now)
             out["next_run_at"] = nxt.isoformat() if nxt else ""
@@ -329,6 +389,11 @@ def manage_cron(
     model: str = "",
     notify_telegram_chat_id: Any = None,
     enabled: Optional[bool] = None,
+    run_at: Optional[str] = None,
+    one_shot: Optional[bool] = None,
+    delete_after_run: Optional[bool] = None,
+    catch_up: Optional[bool] = None,
+    catch_up_window_m: Optional[int] = None,
     jobs_path: Optional[str] = None,
 ) -> dict[str, Any]:
     act = (action or "").strip().lower()
@@ -361,16 +426,28 @@ def manage_cron(
             if any(str(j.get("id")) == job_id for j in jobs):
                 raise ValueError(f"Cron job {job_id!r} already exists. Use action='update'.")
             clean_cron = (cron or "").strip()
-            parse_cron_expr(clean_cron)
+            clean_run_at = ""
+            if run_at is not None and str(run_at).strip():
+                clean_run_at = _parse_run_at(str(run_at).strip(), now)
+            if not clean_cron and not clean_run_at:
+                raise ValueError("Either 'cron' or 'run_at' is required for action='add'.")
+            if clean_cron:
+                parse_cron_expr(clean_cron)
             clean_prompt = (prompt or "").strip()
             if not clean_prompt:
                 raise ValueError("prompt is required for action='add'.")
             memory_store._validate_safe_memory_text(clean_prompt)
             chat_id = _normalize_chat_id(notify_telegram_chat_id)
+            is_one_shot = bool(clean_run_at) if one_shot is None else bool(one_shot)
             job: dict[str, Any] = {
                 "id": job_id,
                 "name": clean_name,
                 "cron": clean_cron,
+                "run_at": clean_run_at,
+                "one_shot": is_one_shot,
+                "delete_after_run": bool(delete_after_run) if delete_after_run is not None else False,
+                "catch_up": bool(catch_up) if catch_up is not None else False,
+                "catch_up_window_m": _clamp_catch_up_window(catch_up_window_m),
                 "prompt": clean_prompt,
                 "model": (model or "").strip(),
                 "notify_telegram_chat_id": chat_id,
@@ -382,6 +459,7 @@ def manage_cron(
                 "last_status": "",
                 "last_conv_id": "",
                 "last_error": "",
+                "last_reply_preview": "",
                 "run_count": 0,
                 "run_now_requested_at": "",
             }
@@ -429,6 +507,17 @@ def manage_cron(
                 job["notify_telegram_chat_id"] = _normalize_chat_id(notify_telegram_chat_id)
             if enabled is not None:
                 job["enabled"] = bool(enabled)
+            if run_at is not None:
+                stripped_ra = str(run_at).strip()
+                job["run_at"] = _parse_run_at(stripped_ra, now) if stripped_ra else ""
+            if one_shot is not None:
+                job["one_shot"] = bool(one_shot)
+            if delete_after_run is not None:
+                job["delete_after_run"] = bool(delete_after_run)
+            if catch_up is not None:
+                job["catch_up"] = bool(catch_up)
+            if catch_up_window_m is not None:
+                job["catch_up_window_m"] = _clamp_catch_up_window(catch_up_window_m)
             job["updated_at"] = now_iso
 
         jobs[idx] = job
@@ -441,6 +530,26 @@ def manage_cron(
         }
 
 
+def _latest_missed_slot(job: dict[str, Any], expr: str, current: dt.datetime) -> Optional[str]:
+    window_m = _clamp_catch_up_window(job.get("catch_up_window_m"))
+    since = current - dt.timedelta(minutes=window_m)
+    ref_dt = _parse_iso_utc(str(job.get("last_run_at") or "")) or _parse_iso_utc(
+        str(job.get("created_at") or "")
+    )
+    if ref_dt is not None and ref_dt > since:
+        since = ref_dt
+    candidate = next_run_time(expr, after=since)
+    latest: Optional[dt.datetime] = None
+    steps = 0
+    while candidate is not None and candidate <= current and steps < 200:
+        latest = candidate
+        candidate = next_run_time(expr, after=candidate)
+        steps += 1
+    if latest is None:
+        return None
+    return minute_slot(expr, latest)
+
+
 def get_due_jobs(
     now: Optional[dt.datetime] = None,
     jobs_path: Optional[str] = None,
@@ -448,6 +557,10 @@ def get_due_jobs(
     """Return list of `(job, slot, is_manual_run_now)` due to execute at `now`."""
     path = get_cron_jobs_path(jobs_path)
     current = now or _now_utc()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=dt.timezone.utc)
+    else:
+        current = current.astimezone(dt.timezone.utc)
     due: list[tuple[dict[str, Any], str, bool]] = []
     with _STORE_LOCK:
         jobs = _load_jobs(path)
@@ -458,6 +571,14 @@ def get_due_jobs(
             continue
         if not job.get("enabled", True):
             continue
+        run_at = str(job.get("run_at") or "").strip()
+        if run_at and not str(job.get("last_run_at") or "").strip():
+            target_dt = _parse_iso_utc(run_at)
+            if target_dt is not None and current >= target_dt:
+                slot = f"once:{run_at}"
+                if slot != str(job.get("last_slot") or ""):
+                    due.append((dict(job), slot, False))
+                    continue
         expr = str(job.get("cron") or "").strip()
         if not expr:
             continue
@@ -466,6 +587,10 @@ def get_due_jobs(
                 slot = minute_slot(expr, current)
                 if slot != str(job.get("last_slot") or ""):
                     due.append((dict(job), slot, False))
+            elif job.get("catch_up"):
+                missed_slot = _latest_missed_slot(job, expr, current)
+                if missed_slot and missed_slot != str(job.get("last_slot") or ""):
+                    due.append((dict(job), missed_slot, False))
         except ValueError:
             continue
     return due
@@ -477,6 +602,7 @@ def record_job_result(
     status: str,
     conv_id: str = "",
     error: str = "",
+    reply_preview: str = "",
     jobs_path: Optional[str] = None,
 ) -> None:
     path = get_cron_jobs_path(jobs_path)
@@ -486,16 +612,24 @@ def record_job_result(
         for idx, job in enumerate(jobs):
             if str(job.get("id")) != job_id:
                 continue
+            is_manual = slot.startswith("manual:")
+            if not is_manual and job.get("one_shot") and job.get("delete_after_run"):
+                jobs.pop(idx)
+                _save_jobs(path, jobs)
+                return
             updated = dict(job)
             updated["last_run_at"] = now_iso
             updated["last_status"] = str(status or "")
             updated["last_conv_id"] = str(conv_id or "")
             updated["last_error"] = str(error or "")[:500]
+            updated["last_reply_preview"] = str(reply_preview or "")[:300]
             updated["run_count"] = int(updated.get("run_count") or 0) + 1
-            if slot.startswith("manual:"):
+            if is_manual:
                 updated["run_now_requested_at"] = ""
             else:
                 updated["last_slot"] = slot
+                if updated.get("one_shot"):
+                    updated["enabled"] = False
             updated["updated_at"] = now_iso
             jobs[idx] = updated
             _save_jobs(path, jobs)
