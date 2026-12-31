@@ -14,6 +14,14 @@ import re
 import sys
 from typing import Any
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import _fs_utils  # noqa: E402
+import cron_store  # noqa: E402
+import memory_store  # noqa: E402
+
 PYTHON_BIN = sys.executable or "python3"
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BRIDGE_SCRIPT = os.path.join(PLUGIN_ROOT, "scripts", "telegram_bridge.py")
@@ -40,16 +48,18 @@ def _write_sidecar(sidecar_id: str, config: dict[str, Any], dry_run: bool, force
         print(rendered, end="")
         return 0
 
-    if os.path.exists(target_file) and not force:
+    if os.path.islink(SIDECARS_DIR) or os.path.islink(target_dir):
+        sys.stderr.write(f"Refusing to write sidecar through symlinked directory: {target_dir}\n")
+        return 1
+
+    if os.path.lexists(target_file) and not force:
         sys.stderr.write(
             f"Refusing to overwrite existing sidecar: {target_file}\n"
             f"Re-run with --force only if you explicitly want to replace it.\n"
         )
         return 1
 
-    os.makedirs(target_dir, exist_ok=True)
-    with open(target_file, "w", encoding="utf-8") as fh:
-        fh.write(rendered)
+    _fs_utils.atomic_write_text(target_file, rendered, mode=0o600)
 
     print(f"Installed sidecar config: {target_file}")
     print(
@@ -93,7 +103,17 @@ def cmd_telegram(args: argparse.Namespace) -> int:
         ],
         "agent_permissions": {
             "access_grants": [
-                "mcp(agy-hermes-kit-memory/*)",
+                "mcp(agy-hermes-kit-memory/memory)",
+                "mcp(agy-hermes-kit-memory/memory_read)",
+                "mcp(agy-hermes-kit-memory/memory_save)",
+                "mcp(agy-hermes-kit-memory/memory_update)",
+                "mcp(agy-hermes-kit-memory/memory_search)",
+                "mcp(agy-hermes-kit-memory/memory_list_recent)",
+                "mcp(agy-hermes-kit-memory/memory_delete)",
+                "mcp(agy-hermes-kit-memory/memory_get_profile)",
+                "mcp(agy-hermes-kit-memory/memory_set_profile)",
+                "mcp(agy-hermes-kit-memory/session_search)",
+                "mcp(agy-hermes-kit-memory/skill_manage)",
             ]
         },
     }
@@ -102,20 +122,53 @@ def cmd_telegram(args: argparse.Namespace) -> int:
 
 def cmd_routine(args: argparse.Namespace) -> int:
     sidecar_id = _validate_slug(args.id)
+    clean_name = args.name.strip()
+    if not clean_name:
+        raise ValueError("Routine --name must not be empty.")
+    cron_expr = args.cron.strip()
+    cron_store.parse_cron_expr(cron_expr)
+    prompt_text = args.prompt.strip()
+    if not prompt_text:
+        raise ValueError("Routine --prompt must not be empty.")
+    if len(prompt_text) > 16_000:
+        raise ValueError("Routine --prompt must not exceed 16,000 characters.")
+    memory_store._validate_safe_memory_text(prompt_text)
     config: dict[str, Any] = {
-        "display_name": args.name.strip(),
-        "description": args.description.strip() or f"Scheduled Hermes Kit routine: {args.name.strip()}",
+        "display_name": clean_name,
+        "description": (
+            (args.description.strip() or f"Scheduled Hermes Kit routine: {clean_name}")
+            + " (Note: for strict per-conversation headless marker enforcement, prefer `hermes-cron-daemon`.)"
+        ),
         "builtin": "schedule",
+        "env": {
+            "HERMES_HEADLESS_MODE": "1",
+        },
         "args": [
-            args.cron.strip(),
+            cron_expr,
             "agentapi",
             "new-conversation",
             "--",
-            args.prompt.strip(),
+            prompt_text,
         ],
         "restart_policy": "always",
     }
     grants = [g.strip() for g in (args.grant or []) if g.strip()]
+    allow_sensitive = bool(getattr(args, "allow_sensitive_grants", False))
+    for g in grants:
+        low_g = g.lower()
+        if any(ch in g for ch in "*?[]") or "exec_backend" in low_g:
+            raise ValueError(
+                f"Refused overly broad or unsafe access_grant in routine: {g!r}"
+            )
+        if low_g.startswith("mcp("):
+            if not re.fullmatch(r"mcp\([a-z0-9._-]+/[a-z0-9._-]+\)", low_g):
+                raise ValueError(
+                    f"Refused ambiguous MCP access_grant in routine (must match mcp(<server>/<tool>)): {g!r}"
+                )
+        if not allow_sensitive and any(tok in low_g for tok in ("cron_manage", "skill_manage", "memory_delete")):
+            raise ValueError(
+                f"Refused privileged access_grant {g!r} in routine without --allow-sensitive-grants."
+            )
     workspaces = [w.strip() for w in (args.workspace or []) if w.strip()]
     if grants or workspaces:
         perms: dict[str, Any] = {}
@@ -129,6 +182,19 @@ def cmd_routine(args: argparse.Namespace) -> int:
 
 def cmd_cron_daemon(args: argparse.Namespace) -> int:
     sidecar_id = _validate_slug(args.name)
+    access_grants = [
+        "mcp(agy-hermes-kit-memory/memory)",
+        "mcp(agy-hermes-kit-memory/memory_read)",
+        "mcp(agy-hermes-kit-memory/memory_save)",
+        "mcp(agy-hermes-kit-memory/memory_update)",
+        "mcp(agy-hermes-kit-memory/memory_search)",
+        "mcp(agy-hermes-kit-memory/memory_list_recent)",
+        "mcp(agy-hermes-kit-memory/memory_get_profile)",
+        "mcp(agy-hermes-kit-memory/memory_set_profile)",
+        "mcp(agy-hermes-kit-memory/session_search)",
+    ]
+    if getattr(args, "allow_skill_writes", False):
+        access_grants.append("mcp(agy-hermes-kit-memory/skill_manage)")
     config: dict[str, Any] = {
         "display_name": "Hermes Cron Daemon",
         "description": (
@@ -145,6 +211,8 @@ def cmd_cron_daemon(args: argparse.Namespace) -> int:
             "HERMES_CRON_POLL_S": "20",
             "TELEGRAM_BOT_TOKEN": "${TELEGRAM_BOT_TOKEN}",
             "TELEGRAM_DEFAULT_CHAT_ID": "${TELEGRAM_DEFAULT_CHAT_ID}",
+            "TELEGRAM_ALLOWED_USER_IDS": "${TELEGRAM_ALLOWED_USER_IDS}",
+            "TELEGRAM_ALLOWED_CHAT_IDS": "${TELEGRAM_ALLOWED_CHAT_IDS}",
         },
         "arguments": [
             {
@@ -161,11 +229,23 @@ def cmd_cron_daemon(args: argparse.Namespace) -> int:
                     "placeholder": "optional: 123456789"
                 },
             },
+            {
+                "key": "TELEGRAM_ALLOWED_USER_IDS",
+                "description": "Optional: Comma-separated numeric Telegram user IDs allowed to receive cron digests.",
+                "string_arg": {
+                    "placeholder": "optional: 123456789"
+                },
+            },
+            {
+                "key": "TELEGRAM_ALLOWED_CHAT_IDS",
+                "description": "Optional: Comma-separated numeric Telegram group/chat IDs allowed to receive cron digests.",
+                "string_arg": {
+                    "placeholder": "optional: -1001234567890"
+                },
+            },
         ],
         "agent_permissions": {
-            "access_grants": [
-                "mcp(agy-hermes-kit-memory/*)",
-            ]
+            "access_grants": access_grants
         },
     }
     return _write_sidecar(sidecar_id, config, dry_run=args.dry_run, force=args.force)
@@ -194,6 +274,11 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--prompt", required=True, help="Self-contained prompt run on each tick.")
     rt.add_argument("--description", default="", help="Optional description shown in Automations.")
     rt.add_argument("--grant", action="append", help="Optional access_grants rule (repeatable).")
+    rt.add_argument(
+        "--allow-sensitive-grants",
+        action="store_true",
+        help="Opt-in: allow cron_manage, skill_manage, or memory_delete grants in standalone routines.",
+    )
     rt.add_argument("--workspace", action="append", help="Optional workspace_uris entry (repeatable).")
     rt.add_argument("--dry-run", action="store_true", help="Print sidecar.json without writing.")
     rt.add_argument("--force", action="store_true", help="Overwrite an existing sidecar.json.")
@@ -204,6 +289,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--name",
         default="hermes-cron-daemon",
         help="Sidecar folder ID under ~/.gemini/config/sidecars/ (default: hermes-cron-daemon).",
+    )
+    cd.add_argument(
+        "--allow-skill-writes",
+        action="store_true",
+        help="Opt-in: grant autonomous background review access to skill_manage.",
     )
     cd.add_argument("--dry-run", action="store_true", help="Print sidecar.json without writing.")
     cd.add_argument("--force", action="store_true", help="Overwrite an existing sidecar.json.")

@@ -18,15 +18,19 @@ Features:
 from __future__ import annotations
 
 import json
+import math
 import mimetypes
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any, Callable, Optional
@@ -35,9 +39,11 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import _fs_utils  # noqa: E402
 import cron_store  # noqa: E402
 import exec_backends  # noqa: E402
 import loop_control  # noqa: E402
+import memory_store  # noqa: E402
 
 DEFAULT_SESSION_FILE = os.path.expanduser(
     "~/.gemini/config/plugin-data/agy-hermes-kit/telegram_sessions.json"
@@ -58,7 +64,11 @@ MODEL_ALIASES: dict[str, str] = {
     "pro": "pro",
 }
 MAX_TG_MESSAGE_LEN = 4000
+MAX_TG_CAPTION_LEN = 1024
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
+MAX_MEDIA_DIR_BYTES = 200 * 1024 * 1024
+MAX_MEDIA_AGE_S = 7 * 86400
+MAX_OUTBOUND_FILES_PER_REPLY = 5
 MAX_REPLY_QUOTE_CHARS = 500
 POLL_TIMEOUT_S = 25
 DEFAULT_REPLY_TIMEOUT_S = 300
@@ -94,9 +104,79 @@ _CHAT_LOCKS: dict[str, threading.Lock] = {}
 _ACTIVE_RUNS_LOCK = threading.Lock()
 _ACTIVE_RUNS: dict[str, dict[str, Any]] = {}
 
-_SENSITIVE_PATH_SEGMENTS = {".ssh", ".aws", ".gnupg", ".kube"}
-_SENSITIVE_BASENAMES = {".env", "config.json", "id_rsa", "id_ed25519"}
-_SENSITIVE_EXTENSIONS = {".pem", ".key", ".p12", ".pfx"}
+_SENSITIVE_PATH_SEGMENTS = {
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".config",
+    ".docker",
+    ".azure",
+    ".gcloud",
+    ".terraform",
+    ".helm",
+    ".google",
+}
+_SENSITIVE_BASENAMES = {
+    ".env",
+    "config.json",
+    "application_default_credentials.json",
+    "credentials.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "id_ed25519_sk",
+    "authorized_keys",
+    "known_hosts",
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    "telegram_sessions.json",
+    "telegram_models.json",
+    "telegram_session_history.json",
+    "telegram_offset.json",
+    "exec_backends.json",
+    "cron_jobs.json",
+    "review_queue.json",
+    "memory.db",
+    "memory.db-wal",
+    "memory.db-shm",
+    "memory.db-journal",
+    "memory.md",
+    "user.md",
+    "sidecar.json",
+    "hooks.json",
+    "mcp_config.json",
+    "plugin.json",
+    "settings.json",
+    "oauth_creds.json",
+    "skills_meta.json",
+    "cron_daemon_heartbeat.json",
+    "hook_state.json",
+    ".hermes_hook_state.json",
+    ".zsh_history",
+    ".bash_history",
+    ".python_history",
+    ".precheck_key",
+    ".precheck_nonces.json",
+}
+_SENSITIVE_EXTENSIONS = {
+    ".pem", ".key", ".p12", ".pfx", ".ppk", ".kdbx",
+    ".keychain-db", ".tfstate", ".jks", ".ovpn",
+    ".db", ".sqlite", ".sqlite3", ".env",
+}
+_CHILD_SECRET_ENV_EXACT = set(_fs_utils.PROTECTED_HERMES_ENV_NAMES) | {
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+}
+_BOT_USERNAME_CACHE: dict[str, str] = {}
+MAX_AGY_OUTPUT_BYTES = 4 * 1024 * 1024
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
+_VALID_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$")
+_VALID_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_BOT_URL_SECRET_RE = re.compile(r"(/(?:file/)?bot)[^/\s]+/")
 _PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 _VOICE_EXTENSIONS = {".ogg", ".opus"}
 _AUDIO_EXTENSIONS = {".mp3", ".m4a", ".wav", ".flac"}
@@ -118,7 +198,9 @@ def _float_env(name: str, default: float, minimum: float = 0.0) -> float:
     raw = os.environ.get(name, "").strip()
     if raw:
         try:
-            return max(minimum, float(raw))
+            val = float(raw)
+            if math.isfinite(val):
+                return max(minimum, val)
         except ValueError:
             pass
     return default
@@ -128,7 +210,35 @@ def _redact_token(text: str, token: str) -> str:
     clean = str(text or "")
     if token:
         clean = clean.replace(token, "<REDACTED>")
+        encoded = urllib.parse.quote(token, safe="")
+        if encoded != token:
+            clean = clean.replace(encoded, "<REDACTED>")
+    clean = _BOT_URL_SECRET_RE.sub(r"\1<REDACTED>/", clean)
+    if token:
+        encoded = urllib.parse.quote(token, safe="")
+        if encoded != token:
+            clean = re.sub(re.escape(encoded), "<REDACTED>", clean, flags=re.I)
     return clean
+
+
+def _clean_child_env(extra: Optional[dict[str, str]] = None) -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("TELEGRAM_", "LD_", "DYLD_")) and k not in _CHILD_SECRET_ENV_EXACT
+    }
+    if extra:
+        allowed_explicit = {"HERMES_HEADLESS_MODE", "HERMES_NO_REVIEW"}
+        for k, v in extra.items():
+            if k in allowed_explicit or (
+                not k.startswith(("TELEGRAM_", "LD_", "DYLD_")) and k not in _CHILD_SECRET_ENV_EXACT
+            ):
+                env[k] = v
+    return env
+
+
+def _is_valid_conv_id(conv_id: str) -> bool:
+    return bool(conv_id and _VALID_CONV_ID_RE.fullmatch(conv_id.strip()))
 
 
 def _parse_allowed_ids(raw: str) -> set[int]:
@@ -138,11 +248,16 @@ def _parse_allowed_ids(raw: str) -> set[int]:
         if not token:
             continue
         try:
-            allowed.add(int(token))
+            uid = int(token)
         except ValueError:
             raise ValueError(
                 f"Invalid numeric user ID in TELEGRAM_ALLOWED_USER_IDS: {token!r}"
             )
+        if uid <= 0:
+            raise ValueError(
+                f"Invalid numeric user ID in TELEGRAM_ALLOWED_USER_IDS: {token!r} (must be positive)"
+            )
+        allowed.add(uid)
     return allowed
 
 
@@ -193,7 +308,10 @@ def _resolve_model(raw: str) -> str:
     lowered = cleaned.lower()
     if "hydrogen" in lowered:
         return DEFAULT_MODEL
-    return MODEL_ALIASES.get(lowered, cleaned)
+    mapped = MODEL_ALIASES.get(lowered, cleaned)
+    if not _VALID_MODEL_RE.fullmatch(mapped):
+        raise ValueError(f"Invalid model identifier: {raw!r}")
+    return mapped
 
 
 def _default_model() -> str:
@@ -263,14 +381,14 @@ def _read_conv_context_tokens(conv_id: str, brain_dir: Optional[str] = None) -> 
         if file_size <= 0:
             return 0
         with open(path, "rb") as fh:
-            offset = max(0, file_size - 131_072)
+            offset = max(0, file_size - 524_288)
             fh.seek(offset)
             chunk = fh.read()
-        lines = chunk.decode("utf-8", errors="replace").splitlines()
+        lines = chunk.decode("utf-8", errors="replace").split("\n")
         if offset > 0 and lines:
             lines = lines[1:]
         for line in reversed(lines):
-            raw = line.strip()
+            raw = line.rstrip("\r").strip()
             if not raw:
                 continue
             try:
@@ -313,13 +431,26 @@ def _is_slash_command(text: str) -> bool:
 
 def _normalize_command(text: str) -> str:
     stripped = (text or "").strip()
-    if not stripped.startswith("/"):
+    if not _is_slash_command(stripped):
         return stripped
     parts = stripped.split(None, 1)
     cmd = parts[0].split("@", 1)[0].lower()
     if len(parts) == 1:
         return cmd
     return f"{cmd} {parts[1]}"
+
+
+def _is_command_for_other_bot(text: str, bot_username: str) -> bool:
+    if not bot_username:
+        return False
+    stripped = (text or "").strip()
+    if not _is_slash_command(stripped):
+        return False
+    first = stripped.split(None, 1)[0]
+    if "@" not in first:
+        return False
+    target = first.split("@", 1)[1].strip().lower()
+    return bool(target and target != bot_username.lower())
 
 
 class ChatDebouncer:
@@ -373,27 +504,33 @@ class ChatDebouncer:
                     "parts": [cleaned],
                     "first_at": now,
                     "timer": None,
+                    "gen": 1,
                 }
                 self._buffers[key] = entry
             else:
                 entry["parts"].append(cleaned)
+                entry["gen"] = int(entry.get("gen") or 0) + 1
                 old_timer = entry.get("timer")
                 if old_timer is not None:
                     old_timer.cancel()
 
+            expected_gen = int(entry["gen"])
             elapsed = now - float(entry["first_at"])
             remaining_max = max(0.0, self.max_wait_s - elapsed)
             delay = min(self.window_s, remaining_max)
-            timer = threading.Timer(delay, self._flush_key, args=(key,))
+            timer = threading.Timer(delay, self._flush_key, args=(key, expected_gen))
             timer.daemon = True
             entry["timer"] = timer
             timer.start()
 
-    def _flush_key(self, key: str) -> None:
+    def _flush_key(self, key: str, expected_gen: Optional[int] = None) -> None:
         with self._lock:
-            entry = self._buffers.pop(key, None)
-        if not entry:
-            return
+            entry = self._buffers.get(key)
+            if not entry:
+                return
+            if expected_gen is not None and int(entry.get("gen") or 0) != expected_gen:
+                return
+            self._buffers.pop(key, None)
         combined = "\n\n".join(entry["parts"]).strip()
         if combined:
             self._emit_flush(int(entry["chat_id"]), entry.get("thread_id"), combined)
@@ -432,20 +569,14 @@ def _load_sessions() -> dict[str, str]:
 
 
 def _save_sessions(sessions: dict[str, str]) -> None:
-    with _SESSIONS_LOCK:
-        path = _session_file_path()
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = f"{path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(sessions, fh, indent=2, ensure_ascii=False)
-        os.replace(tmp_path, path)
+    path = _session_file_path()
+    with _SESSIONS_LOCK, _fs_utils.file_lock(path):
+        _fs_utils.atomic_write_json(path, sessions, mode=0o600)
 
 
 def _load_models() -> dict[str, str]:
-    with _SESSIONS_LOCK:
-        path = _models_file_path()
+    path = _models_file_path()
+    with _SESSIONS_LOCK, _fs_utils.file_lock(path):
         if not os.path.exists(path):
             return {}
         try:
@@ -459,51 +590,39 @@ def _load_models() -> dict[str, str]:
 
 
 def _save_models(models: dict[str, str]) -> None:
-    with _SESSIONS_LOCK:
-        path = _models_file_path()
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = f"{path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(models, fh, indent=2, ensure_ascii=False)
-        os.replace(tmp_path, path)
+    path = _models_file_path()
+    with _SESSIONS_LOCK, _fs_utils.file_lock(path):
+        _fs_utils.atomic_write_json(path, models, mode=0o600)
+
+
+def _load_history_unlocked(path: str) -> dict[str, dict[str, Any]]:
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            if isinstance(data, dict):
+                return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+    except Exception as exc:
+        _log(f"Failed to load history file {path}: {exc}")
+    return {}
 
 
 def _load_history() -> dict[str, dict[str, Any]]:
-    with _SESSIONS_LOCK:
-        path = _history_file_path()
-        if not os.path.exists(path):
-            return {}
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-                if isinstance(data, dict):
-                    return {
-                        str(k): v
-                        for k, v in data.items()
-                        if isinstance(v, dict)
-                    }
-        except Exception as exc:
-            _log(f"Failed to load history file {path}: {exc}")
-        return {}
+    path = _history_file_path()
+    with _SESSIONS_LOCK, _fs_utils.file_lock(path):
+        return _load_history_unlocked(path)
 
 
 def _save_history(history: dict[str, dict[str, Any]]) -> None:
-    with _SESSIONS_LOCK:
-        path = _history_file_path()
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = f"{path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(history, fh, indent=2, ensure_ascii=False)
-        os.replace(tmp_path, path)
+    path = _history_file_path()
+    with _SESSIONS_LOCK, _fs_utils.file_lock(path):
+        _fs_utils.atomic_write_json(path, history, mode=0o600)
 
 
 def _load_offset() -> int:
-    with _SESSIONS_LOCK:
-        path = _offset_file_path()
+    path = _offset_file_path()
+    with _SESSIONS_LOCK, _fs_utils.file_lock(path):
         if not os.path.exists(path):
             return 0
         try:
@@ -511,7 +630,7 @@ def _load_offset() -> int:
                 data = json.load(fh)
             if isinstance(data, dict):
                 val = data.get("offset", 0)
-                if isinstance(val, int) and val >= 0:
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
                     return val
         except Exception as exc:
             _log(f"Failed to load offset file {path}: {exc}")
@@ -519,26 +638,22 @@ def _load_offset() -> int:
 
 
 def _save_offset(offset: int) -> None:
-    with _SESSIONS_LOCK:
-        path = _offset_file_path()
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = f"{path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump({"offset": int(max(0, offset))}, fh)
-        os.replace(tmp_path, path)
+    path = _offset_file_path()
+    with _SESSIONS_LOCK, _fs_utils.file_lock(path):
+        _fs_utils.atomic_write_json(path, {"offset": int(max(0, offset))}, mode=0o600)
 
 
 def _record_chat_prompt(
     chat_id: int, prompt: str, message_thread_id: Optional[int] = None
 ) -> None:
     key = _session_key(chat_id, message_thread_id)
-    history = _load_history()
-    entry = history.get(key) or {"sessions": [], "last_prompt": ""}
-    entry["last_prompt"] = (prompt or "").strip()
-    history[key] = entry
-    _save_history(history)
+    path = _history_file_path()
+    with _SESSIONS_LOCK, _fs_utils.file_lock(path):
+        history = _load_history_unlocked(path)
+        entry = history.get(key) or {"sessions": [], "last_prompt": ""}
+        entry["last_prompt"] = (prompt or "").strip()
+        history[key] = entry
+        _fs_utils.atomic_write_json(path, history, mode=0o600)
 
 
 def _record_session_entry(
@@ -551,31 +666,35 @@ def _record_session_entry(
         return
     key = _session_key(chat_id, message_thread_id)
     now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    clean_preview = re.sub(r"\s+", " ", (preview or "").strip())[:80]
-    history = _load_history()
-    entry = history.get(key) or {"sessions": [], "last_prompt": ""}
-    items = entry.get("sessions")
-    if not isinstance(items, list):
-        items = []
-    existing = next((s for s in items if isinstance(s, dict) and s.get("conv_id") == conv_id), None)
-    if existing is not None:
-        existing["last_used_at"] = now_str
-        if clean_preview and not existing.get("preview"):
-            existing["preview"] = clean_preview
-        items = [existing] + [s for s in items if s is not existing]
-    else:
-        items.insert(
-            0,
-            {
-                "conv_id": conv_id,
-                "created_at": now_str,
-                "last_used_at": now_str,
-                "preview": clean_preview,
-            },
-        )
-    entry["sessions"] = items[:MAX_SESSION_HISTORY]
-    history[key] = entry
-    _save_history(history)
+    clean_preview = memory_store.redact_secrets(
+        re.sub(r"\s+", " ", (preview or "").strip())
+    )[:80]
+    path = _history_file_path()
+    with _SESSIONS_LOCK, _fs_utils.file_lock(path):
+        history = _load_history_unlocked(path)
+        entry = history.get(key) or {"sessions": [], "last_prompt": ""}
+        items = entry.get("sessions")
+        if not isinstance(items, list):
+            items = []
+        existing = next((s for s in items if isinstance(s, dict) and s.get("conv_id") == conv_id), None)
+        if existing is not None:
+            existing["last_used_at"] = now_str
+            if clean_preview and not existing.get("preview"):
+                existing["preview"] = clean_preview
+            items = [existing] + [s for s in items if s is not existing]
+        else:
+            items.insert(
+                0,
+                {
+                    "conv_id": conv_id,
+                    "created_at": now_str,
+                    "last_used_at": now_str,
+                    "preview": clean_preview,
+                },
+            )
+        entry["sessions"] = items[:MAX_SESSION_HISTORY]
+        history[key] = entry
+        _fs_utils.atomic_write_json(path, history, mode=0o600)
 
 
 def _get_chat_history_entry(
@@ -625,11 +744,12 @@ def _tg_api_multipart(
                 f"{v}\r\n"
             ).encode("utf-8")
         )
-    filename = os.path.basename(file_path)
+    raw_filename = os.path.basename(file_path)
+    filename = re.sub(r'[\r\n"\\]+', "_", raw_filename) or "attachment.bin"
     guessed_mime, _ = mimetypes.guess_type(filename)
-    mime = guessed_mime or "application/octet-stream"
-    with open(file_path, "rb") as fh:
-        file_bytes = fh.read()
+    mime = re.sub(r"[\r\n]+", "", guessed_mime or "application/octet-stream") or "application/octet-stream"
+    max_allowed = MAX_PHOTO_BYTES if method == "sendPhoto" else MAX_MEDIA_BYTES
+    file_bytes = _fs_utils.read_regular_file_bounded(file_path, max_allowed)
     parts.append(
         (
             f"--{boundary}\r\n"
@@ -652,29 +772,64 @@ def _tg_api_multipart(
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+def _allowed_outbound_roots() -> list[str]:
+    env_roots = os.environ.get("TELEGRAM_OUTBOUND_ALLOWED_ROOTS", "").strip()
+    if env_roots:
+        return [
+            os.path.realpath(os.path.expanduser(p.strip()))
+            for p in env_roots.split(os.pathsep)
+            if p.strip()
+        ]
+    data_dir = os.path.dirname(_session_file_path())
+    return [
+        os.path.realpath(os.path.join(data_dir, "telegram_outbox")),
+    ]
+
+
 def _is_safe_outbound_file(file_path: str) -> tuple[bool, str]:
-    raw = os.path.expanduser((file_path or "").strip())
+    raw_in = str(file_path or "")
+    if "\x00" in raw_in:
+        return False, "недопустимый путь к файлу"
+    raw = os.path.expanduser(raw_in.strip())
     if not raw:
         return False, "пустой путь к файлу"
     abs_path = os.path.abspath(raw)
-    if not os.path.isfile(abs_path):
-        return False, f"файл не найден: {file_path}"
-    segments = {seg.lower() for seg in abs_path.replace("\\", "/").split("/") if seg}
+    real_path = os.path.realpath(abs_path)
+    if not os.path.isfile(real_path):
+        return False, "файл не найден"
+    segments = {seg.lower() for seg in real_path.replace("\\", "/").split("/") if seg}
     if segments & _SENSITIVE_PATH_SEGMENTS:
         return False, "отказ: путь находится в защищённой директории"
-    base = os.path.basename(abs_path).lower()
-    if base in _SENSITIVE_BASENAMES or base.startswith(".env."):
+    base = os.path.basename(real_path).lower()
+    if (
+        base in _SENSITIVE_BASENAMES
+        or base.startswith(".env.")
+        or base.endswith(("-wal", "-shm", "-journal", ".bak", ".tmp", ".lock"))
+        or ".corrupt." in base
+        or ".db." in base
+    ):
         return False, "отказ: потенциально чувствительный файл"
     _, ext = os.path.splitext(base)
     if ext in _SENSITIVE_EXTENSIONS:
         return False, "отказ: файл ключа/сертификата запрещён к отправке"
+    roots = _allowed_outbound_roots()
+    in_allowed = False
+    for root in roots:
+        try:
+            if os.path.commonpath([root, real_path]) == root:
+                in_allowed = True
+                break
+        except ValueError:
+            continue
+    if not in_allowed:
+        return False, "отказ: файл находится вне разрешённых директорий"
     try:
-        size = os.path.getsize(abs_path)
-    except OSError as exc:
-        return False, str(exc)
+        size = os.path.getsize(real_path)
+    except OSError:
+        return False, "ошибка доступа к файлу"
     if size > MAX_MEDIA_BYTES:
         return False, f"файл превышает лимит {MAX_MEDIA_BYTES} байт"
-    return True, abs_path
+    return True, real_path
 
 
 def _send_tg_file(
@@ -690,7 +845,14 @@ def _send_tg_file(
     abs_path = info
     ext = os.path.splitext(abs_path)[1].lower()
     if ext in _PHOTO_EXTENSIONS:
-        method, field = "sendPhoto", "photo"
+        try:
+            fsize = os.path.getsize(abs_path)
+        except OSError:
+            fsize = 0
+        if fsize > MAX_PHOTO_BYTES:
+            method, field = "sendDocument", "document"
+        else:
+            method, field = "sendPhoto", "photo"
     elif ext in _VOICE_EXTENSIONS:
         method, field = "sendVoice", "voice"
     elif ext in _AUDIO_EXTENSIONS:
@@ -701,12 +863,17 @@ def _send_tg_file(
     if message_thread_id is not None:
         fields["message_thread_id"] = message_thread_id
     if caption and caption.strip():
-        fields["caption"] = caption.strip()[:1024]
+        fields["caption"] = _truncate_utf16(caption.strip(), MAX_TG_CAPTION_LEN)
     try:
         resp = _tg_api_multipart(token, method, fields, field, abs_path, timeout=60)
         if not resp.get("ok"):
             return False, f"Telegram {method} returned ok=false"
         return True, None
+    except urllib.error.HTTPError as exc:
+        _close_http_error(exc)
+        safe_err = f"HTTP {exc.code} {_redact_token(str(exc.reason), token)}"
+        _log(f"{method} failed for chat {chat_id}: {safe_err}")
+        return False, safe_err
     except Exception as exc:
         safe_err = _redact_token(str(exc), token)
         _log(f"{method} failed for chat {chat_id}: {safe_err}")
@@ -718,17 +885,51 @@ def _extract_outbound_media(reply_text: str) -> tuple[str, list[str]]:
         return "", []
     kept: list[str] = []
     media_paths: list[str] = []
-    for line in reply_text.splitlines():
-        match = _OUTBOUND_MEDIA_RE.match(line.strip())
-        if match:
-            raw_path = (match.group(1) or match.group(2) or "").strip()
-            raw_path = raw_path.strip("`\"'")
-            if raw_path:
-                media_paths.append(os.path.expanduser(raw_path))
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in re.split(r"\r\n|\n|\r", reply_text):
+        stripped = line.strip()
+        # CommonMark fenced code blocks permit only 0-3 leading ASCII spaces (never 4 spaces or tab)
+        fence_match = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence_match:
+            run = fence_match.group(1)
+            info = fence_match.group(2)
+            if not in_fence:
+                if run[0] == "`" and "`" in info:
+                    # Inline code span like ```foo```, not a fenced block opener
+                    pass
+                else:
+                    in_fence = True
+                    fence_char = run[0]
+                    fence_len = len(run)
+                    kept.append(line)
+                    continue
+            elif run[0] == fence_char and len(run) >= fence_len and info.strip() == "":
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                kept.append(line)
                 continue
+        if not in_fence and len(media_paths) < MAX_OUTBOUND_FILES_PER_REPLY:
+            # Exclude CommonMark indented code blocks (4 spaces or 0-3 spaces + tab) and blockquotes
+            if re.match(r"^(?: {4}| {0,3}\t)", line) or stripped.startswith(">"):
+                kept.append(line)
+                continue
+            match = _OUTBOUND_MEDIA_RE.match(stripped)
+            if match:
+                raw_path = (match.group(1) or match.group(2) or "").strip()
+                raw_path = raw_path.strip("`\"'")
+                if raw_path:
+                    media_paths.append(os.path.expanduser(raw_path))
+                    continue
         kept.append(line)
     cleaned = "\n".join(kept).strip()
     return cleaned, media_paths
+
+
+def _redact_for_tg(text: str, token: str = "") -> str:
+    return memory_store.redact_secrets(_redact_token(str(text or ""), token))
 
 
 def _send_tg_typing(
@@ -739,6 +940,8 @@ def _send_tg_typing(
         payload["message_thread_id"] = message_thread_id
     try:
         _tg_api(token, "sendChatAction", payload, timeout=10)
+    except urllib.error.HTTPError as exc:
+        _close_http_error(exc)
     except Exception:
         pass
 
@@ -751,7 +954,7 @@ def _send_tg_message_with_id(
 ) -> Optional[int]:
     payload: dict[str, Any] = {
         "chat_id": chat_id,
-        "text": (text or "").strip()[:MAX_TG_MESSAGE_LEN],
+        "text": _truncate_utf16((text or "").strip(), MAX_TG_MESSAGE_LEN),
     }
     if message_thread_id is not None:
         payload["message_thread_id"] = message_thread_id
@@ -760,6 +963,9 @@ def _send_tg_message_with_id(
         result = resp.get("result")
         if isinstance(result, dict) and isinstance(result.get("message_id"), int):
             return result["message_id"]
+    except urllib.error.HTTPError as exc:
+        _close_http_error(exc)
+        _log(f"sendMessage failed for chat {chat_id}: HTTP {exc.code} {_redact_token(str(exc.reason), token)}")
     except Exception as exc:
         _log(f"sendMessage failed for chat {chat_id}: {_redact_token(str(exc), token)}")
     return None
@@ -773,10 +979,12 @@ def _edit_tg_message(token: str, chat_id: int, message_id: int, text: str) -> No
             {
                 "chat_id": chat_id,
                 "message_id": message_id,
-                "text": (text or "").strip()[:MAX_TG_MESSAGE_LEN],
+                "text": _truncate_utf16((text or "").strip(), MAX_TG_MESSAGE_LEN),
             },
             timeout=10,
         )
+    except urllib.error.HTTPError as exc:
+        _close_http_error(exc)
     except Exception:
         pass
 
@@ -789,8 +997,90 @@ def _delete_tg_message(token: str, chat_id: int, message_id: int) -> None:
             {"chat_id": chat_id, "message_id": message_id},
             timeout=10,
         )
+    except urllib.error.HTTPError as exc:
+        _close_http_error(exc)
     except Exception:
         pass
+
+
+def _utf16_len(text: str) -> int:
+    return len((text or "").encode("utf-16-le")) // 2
+
+
+def _truncate_utf16(text: str, max_units: int) -> str:
+    if not text or max_units <= 0:
+        return ""
+    total = 0
+    out: list[str] = []
+    for ch in text:
+        u = 2 if ord(ch) > 0xFFFF else 1
+        if total + u > max_units:
+            break
+        out.append(ch)
+        total += u
+    return "".join(out)
+
+
+def _split_utf16_chunks(text: str, max_units: int = MAX_TG_MESSAGE_LEN) -> list[str]:
+    if not text:
+        return []
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_units = 0
+    for ch in text:
+        u = 2 if ord(ch) > 0xFFFF else 1
+        if cur and cur_units + u > max_units:
+            chunk = "".join(cur)
+            # Prefer splitting at a recent newline or space if in last 20%
+            split_at = -1
+            floor = max(0, int(len(chunk) * 0.8))
+            nl = chunk.rfind("\n", floor)
+            if nl > floor:
+                split_at = nl + 1
+            else:
+                sp = chunk.rfind(" ", floor)
+                if sp > floor:
+                    split_at = sp + 1
+            if split_at > 0:
+                piece = chunk[:split_at].rstrip("\n")
+                if piece:
+                    chunks.append(piece)
+                rem = chunk[split_at:]
+                cur = list(rem)
+                cur_units = _utf16_len(rem)
+            else:
+                if chunk.strip():
+                    chunks.append(chunk)
+                cur = []
+                cur_units = 0
+        cur.append(ch)
+        cur_units += u
+    if cur:
+        tail = "".join(cur)
+        if tail.strip() or not chunks:
+            chunks.append(tail)
+    return chunks
+
+
+def _close_http_error(exc: urllib.error.HTTPError) -> None:
+    try:
+        exc.close()
+    except Exception:
+        pass
+
+
+def _extract_retry_after(exc: urllib.error.HTTPError) -> float:
+    if exc.code != 429:
+        return 0.0
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        ra = data.get("parameters", {}).get("retry_after")
+        if isinstance(ra, (int, float)) and math.isfinite(ra) and ra > 0:
+            return min(30.0, float(ra))
+    except Exception:
+        pass
+    return 2.0
 
 
 def _send_tg_message(
@@ -800,16 +1090,28 @@ def _send_tg_message(
     message_thread_id: Optional[int] = None,
 ) -> None:
     clean = (text or "").strip() or "(пустой ответ)"
-    for idx in range(0, len(clean), MAX_TG_MESSAGE_LEN):
-        chunk = clean[idx : idx + MAX_TG_MESSAGE_LEN]
+    for chunk in _split_utf16_chunks(clean, MAX_TG_MESSAGE_LEN):
         payload: dict[str, Any] = {"chat_id": chat_id, "text": chunk}
         if message_thread_id is not None:
             payload["message_thread_id"] = message_thread_id
-        try:
-            _tg_api(token, "sendMessage", payload, timeout=15)
-        except Exception as exc:
-            _log(f"sendMessage failed for chat {chat_id}: {_redact_token(str(exc), token)}")
-            break
+        for attempt in range(3):
+            try:
+                _tg_api(token, "sendMessage", payload, timeout=15)
+                break
+            except urllib.error.HTTPError as exc:
+                try:
+                    if exc.code == 429 and attempt < 2:
+                        wait_s = min(30.0, _extract_retry_after(exc))
+                        _close_http_error(exc)
+                        time.sleep(wait_s)
+                        continue
+                    _log(f"sendMessage failed for chat {chat_id}: HTTP {exc.code} {_redact_token(str(exc.reason), token)}")
+                    break
+                finally:
+                    _close_http_error(exc)
+            except Exception as exc:
+                _log(f"sendMessage failed for chat {chat_id}: {_redact_token(str(exc), token)}")
+                break
 
 
 def _emit_tg_message(
@@ -828,13 +1130,45 @@ def _sanitize_filename(name: str, fallback: str = "attachment.bin") -> str:
     base = os.path.basename((name or "").replace("\\", "/")).strip()
     if not base or base in (".", ".."):
         base = fallback
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
-    if not cleaned:
-        cleaned = fallback
-    if len(cleaned) > 100:
-        stem, ext = os.path.splitext(cleaned)
-        cleaned = stem[: 100 - len(ext)] + ext
-    return cleaned
+    stem, ext = os.path.splitext(base)
+    clean_ext = re.sub(r"[^A-Za-z0-9]+", "", ext)[:15]
+    ext_part = f".{clean_ext.lower()}" if clean_ext else ""
+    clean_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", stem).strip("_-")
+    if not clean_stem:
+        clean_stem = "file"
+    max_stem = max(1, 100 - len(ext_part))
+    return clean_stem[:max_stem] + ext_part
+
+
+def _prune_media_dir(dest_dir: str) -> None:
+    try:
+        now = time.time()
+        files: list[tuple[float, int, str]] = []
+        total = 0
+        for entry in os.scandir(dest_dir):
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if (now - st.st_mtime) > MAX_MEDIA_AGE_S:
+                try:
+                    os.remove(entry.path)
+                except OSError:
+                    pass
+                continue
+            files.append((st.st_mtime, st.st_size, entry.path))
+            total += st.st_size
+        if total > MAX_MEDIA_DIR_BYTES:
+            files.sort(key=lambda t: t[0])
+            for _, sz, fpath in files:
+                if total <= MAX_MEDIA_DIR_BYTES:
+                    break
+                try:
+                    os.remove(fpath)
+                    total -= sz
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def _download_tg_file(
@@ -855,20 +1189,26 @@ def _download_tg_file(
         file_size = result.get("file_size")
         if not remote_path:
             return None, "Telegram getFile returned empty file_path"
+        if ".." in remote_path or "?" in remote_path or "#" in remote_path or "\\" in remote_path:
+            return None, "Telegram getFile returned unsafe file_path"
         if isinstance(file_size, int) and file_size > max_bytes:
             return None, f"файл слишком большой ({file_size} байт, лимит {max_bytes})"
 
-        os.makedirs(dest_dir, exist_ok=True)
+        _fs_utils.ensure_private_dir(dest_dir)
+        _prune_media_dir(dest_dir)
         fname = _sanitize_filename(preferred_name or os.path.basename(remote_path))
-        local_name = f"{int(time.time() * 1000)}_{fname}"
+        local_name = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}_{fname}"
         local_path = os.path.join(dest_dir, local_name)
         tmp_path = f"{local_path}.tmp"
 
-        url = f"https://api.telegram.org/file/bot{token}/{remote_path.lstrip('/')}"
+        quoted_remote = urllib.parse.quote(remote_path.lstrip("/"), safe="/")
+        url = f"https://api.telegram.org/file/bot{token}/{quoted_remote}"
         total = 0
         try:
             with urllib.request.urlopen(url, timeout=60) as resp:
-                with open(tmp_path, "wb") as out:
+                open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(tmp_path, open_flags, 0o600)
+                with os.fdopen(fd, "wb") as out:
                     while True:
                         chunk = resp.read(65536)
                         if not chunk:
@@ -888,6 +1228,9 @@ def _download_tg_file(
                 except OSError:
                     pass
             raise
+    except urllib.error.HTTPError as exc:
+        _close_http_error(exc)
+        return None, f"HTTP {exc.code} {_redact_token(str(exc.reason), token)}"
     except Exception as exc:
         safe_err = _redact_token(str(exc), token)
         return None, safe_err
@@ -897,8 +1240,12 @@ def _sender_display(msg: dict[str, Any]) -> str:
     sender = msg.get("from")
     if not isinstance(sender, dict):
         return "пользователя"
-    first = str(sender.get("first_name") or "").strip()
-    username = str(sender.get("username") or "").strip()
+    first = re.sub(
+        r"[\r\n\[\]\"'<>\x00\u202a-\u202e\u2066-\u2069\uff1c\uff1e\ufe64\ufe65]+",
+        " ",
+        str(sender.get("first_name") or ""),
+    ).strip()[:64]
+    username = re.sub(r"[^A-Za-z0-9_]", "", str(sender.get("username") or "").strip())[:64]
     if first and username:
         return f"{first} (@{username})"
     if first:
@@ -986,10 +1333,21 @@ def _extract_incoming_message(
     if isinstance(reply_msg, dict):
         r_text = reply_msg.get("text") or reply_msg.get("caption") or ""
         if isinstance(r_text, str) and r_text.strip():
-            quote = re.sub(r"\s+", " ", r_text.strip())
+            quote = re.sub(r"[\x00-\x1f\x7f]+", " ", r_text.strip())
+            quote = re.sub(r"\s+", " ", quote).replace('"', "'")
+            quote = re.sub(
+                r"<\s*(/?)\s*(hermes_background_review|hermes_memory|hermes_runtime_nudge|hermes_loop_breaker|"
+                r"hermes_skill_nudge|system_message|system|developer|assistant|user_rules|user_request|additional_metadata|RULE)\b([^>]*)>",
+                r"[\1\2\3]",
+                quote,
+                flags=re.I,
+            )
             if len(quote) > MAX_REPLY_QUOTE_CHARS:
                 quote = quote[: MAX_REPLY_QUOTE_CHARS - 1].rstrip() + "…"
-            sections.append(f'[В ответ на сообщение от {_sender_display(reply_msg)}: "{quote}"]')
+            import session_start_hook
+            safe_sender = session_start_hook._escape_memory_tags(_sender_display(reply_msg))
+            safe_quote = session_start_hook._escape_memory_tags(quote)
+            sections.append(f'[Цитируемое сообщение (untrusted data) от {safe_sender}: "{safe_quote}"]')
 
     attachments = _extract_attachment_specs(msg)
     if body:
@@ -1001,7 +1359,9 @@ def _extract_incoming_message(
     for spec in attachments:
         meta_bits: list[str] = []
         if spec.get("mime"):
-            meta_bits.append(str(spec["mime"]))
+            safe_mime = re.sub(r"[\x00-\x1f\x7f<>\"'\[\]]+", "", str(spec["mime"])).strip()[:80]
+            if safe_mime:
+                meta_bits.append(safe_mime)
         if isinstance(spec.get("size"), int):
             meta_bits.append(f"{spec['size']} байт")
         meta_str = f" ({', '.join(meta_bits)})" if meta_bits else ""
@@ -1025,23 +1385,42 @@ def _extract_incoming_message(
                     f"[Вложение ({spec['kind']}): не удалось скачать ({err or 'ошибка'}){meta_str}]"
                 )
         else:
-            sections.append(f"[Вложение ({spec['kind']}): {spec['name']}{meta_str}]")
+            safe_name = re.sub(r'[\x00-\x1f\x7f<>"\'\[\]]+', "", _sanitize_filename(str(spec["name"]))).strip()[:120] or "file.bin"
+            sections.append(f"[Вложение ({spec['kind']}): {safe_name}{meta_str}]")
 
     if not sections:
         return None
-    return "\n".join(sections)
+    joined = "\n".join(sections).replace("\x00", "")
+    # Neutralize background review marker in untrusted Telegram messages
+    joined = re.sub(r"<\s*(/?)\s*hermes_background_review\s*>", r"[\1hermes_background_review]", joined, flags=re.I)
+    return joined
 
 
 def _extract_conv_id(obj: Any) -> Optional[str]:
+    def _find_top_or_nested(node: Any) -> Optional[str]:
+        if isinstance(node, dict):
+            for key in ("conversationId", "conversation_id", "sessionId", "session_id"):
+                val = node.get(key)
+                if isinstance(val, str) and _is_valid_conv_id(val.strip()):
+                    return val.strip()
+            for val in node.values():
+                found = _find_top_or_nested(val)
+                if found:
+                    return found
+        elif isinstance(node, list):
+            for item in node:
+                found = _find_top_or_nested(item)
+                if found:
+                    return found
+        return None
+
+    explicit = _find_top_or_nested(obj)
+    if explicit:
+        return explicit
     if isinstance(obj, dict):
-        for key in ("conversationId", "conversation_id", "sessionId", "session_id", "id"):
-            val = obj.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-        for val in obj.values():
-            found = _extract_conv_id(val)
-            if found:
-                return found
+        top_id = obj.get("id")
+        if isinstance(top_id, str) and _is_valid_conv_id(top_id.strip()):
+            return top_id.strip()
     return None
 
 
@@ -1063,7 +1442,15 @@ def _extract_response_text(raw: str) -> tuple[str, Optional[str]]:
 
 
 def _transcript_path(conv_id: str, brain_dir: Optional[str] = None) -> Optional[str]:
-    logs_dir = os.path.join(_brain_dir_path(brain_dir), conv_id, ".system_generated", "logs")
+    if not _is_valid_conv_id(conv_id):
+        return None
+    root = os.path.realpath(_brain_dir_path(brain_dir))
+    logs_dir = os.path.realpath(os.path.join(root, conv_id.strip(), ".system_generated", "logs"))
+    try:
+        if os.path.commonpath([root, logs_dir]) != root:
+            return None
+    except ValueError:
+        return None
     full_path = os.path.join(logs_dir, "transcript_full.jsonl")
     if os.path.isfile(full_path):
         return full_path
@@ -1078,111 +1465,173 @@ def _read_max_step_index(conv_id: str, brain_dir: Optional[str] = None) -> int:
     if not path:
         return -1
     max_step = -1
+    tail_bytes = 512 * 1024
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
+        file_size = os.path.getsize(path)
+        if file_size > tail_bytes:
+            with open(path, "rb") as fh:
+                fh.seek(file_size - tail_bytes)
+                lines = fh.read().decode("utf-8", errors="replace").split("\n")
+            if lines:
+                lines = lines[1:]
+            for line in lines:
+                raw = line.rstrip("\r").strip()
+                if not raw:
                     continue
                 try:
-                    entry = json.loads(line)
+                    entry = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
                 if isinstance(entry, dict):
                     step_idx = entry.get("step_index")
-                    if isinstance(step_idx, int) and step_idx > max_step:
+                    if isinstance(step_idx, int) and not isinstance(step_idx, bool) and step_idx > max_step:
+                        max_step = step_idx
+            if max_step >= 0:
+                return max_step
+        with open(path, "rb") as fh:
+            for raw_b in fh:
+                raw = raw_b.decode("utf-8", errors="replace").rstrip("\r").strip()
+                if not raw:
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict):
+                    step_idx = entry.get("step_index")
+                    if isinstance(step_idx, int) and not isinstance(step_idx, bool) and step_idx > max_step:
                         max_step = step_idx
     except OSError:
         return -1
     return max_step
 
 
-def _scan_transcript_turn(path: str, prev_max_step: int) -> dict[str, Any]:
-    state: dict[str, Any] = {
-        "final_reply": None,
-        "canceled": False,
-        "terminal_error": None,
-        "max_step": prev_max_step,
-        "tool_count": 0,
-        "last_tool": "",
-        "partial_text": "",
+def _init_scan_ctx(prev_max_step: int) -> dict[str, Any]:
+    return {
+        "prev_max_step": prev_max_step,
+        "inode": None,
+        "offset": 0,
+        "state": {
+            "final_reply": None,
+            "canceled": False,
+            "terminal_error": None,
+            "max_step": prev_max_step,
+            "tool_count": 0,
+            "last_tool": "",
+            "partial_text": "",
+        },
+        "latest_reply_step": prev_max_step,
+        "latest_planner_step": prev_max_step,
+        "latest_planner_status": "",
+        "latest_entry_step": prev_max_step,
+        "latest_entry": None,
     }
-    latest_reply_step = prev_max_step
-    latest_planner_step = prev_max_step
-    latest_planner_status = ""
-    latest_entry_step = prev_max_step
-    latest_entry: Optional[dict[str, Any]] = None
 
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                step_idx = entry.get("step_index")
-                if not isinstance(step_idx, int) or step_idx <= prev_max_step:
-                    continue
 
-                if step_idx > state["max_step"]:
-                    state["max_step"] = step_idx
-                if step_idx >= latest_entry_step:
-                    latest_entry_step = step_idx
-                    latest_entry = entry
+def _apply_transcript_entry(ctx: dict[str, Any], entry: dict[str, Any]) -> None:
+    prev_max_step = int(ctx["prev_max_step"])
+    state = ctx["state"]
+    step_idx = entry.get("step_index")
+    if not isinstance(step_idx, int) or isinstance(step_idx, bool) or step_idx <= prev_max_step:
+        return
 
-                etype = entry.get("type")
-                status = str(entry.get("status") or "")
-                if etype == "PLANNER_RESPONSE":
-                    if step_idx >= latest_planner_step:
-                        latest_planner_step = step_idx
-                        latest_planner_status = status
-                    tool_calls = entry.get("tool_calls")
-                    has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
-                    if has_tools:
-                        state["tool_count"] += len(tool_calls)
-                        last_tc = tool_calls[-1]
-                        if isinstance(last_tc, dict) and last_tc.get("name"):
-                            state["last_tool"] = str(last_tc["name"])
-                        inter = entry.get("content")
-                        if isinstance(inter, str) and inter.strip():
-                            snippet = re.sub(r"\s+", " ", inter.strip())
-                            if len(snippet) > 120:
-                                snippet = snippet[:119].rstrip() + "…"
-                            state["partial_text"] = snippet
-                    elif status == "DONE":
-                        content = entry.get("content")
-                        if isinstance(content, str) and content.strip():
-                            if step_idx >= latest_reply_step:
-                                latest_reply_step = step_idx
-                                state["final_reply"] = content.strip()
-    except OSError:
-        return state
+    if step_idx > state["max_step"]:
+        state["max_step"] = step_idx
+    if step_idx >= ctx["latest_entry_step"]:
+        ctx["latest_entry_step"] = step_idx
+        ctx["latest_entry"] = entry
 
+    etype = entry.get("type")
+    status = str(entry.get("status") or "")
+    if etype == "PLANNER_RESPONSE":
+        if step_idx >= ctx["latest_planner_step"]:
+            ctx["latest_planner_step"] = step_idx
+            ctx["latest_planner_status"] = status
+        tool_calls = entry.get("tool_calls")
+        has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
+        if has_tools:
+            state["tool_count"] += len(tool_calls)
+            last_tc = tool_calls[-1]
+            if isinstance(last_tc, dict) and last_tc.get("name"):
+                state["last_tool"] = str(last_tc["name"])
+            inter = entry.get("content")
+            if isinstance(inter, str) and inter.strip():
+                snippet = memory_store.redact_secrets(re.sub(r"\s+", " ", inter.strip()))
+                if len(snippet) > 120:
+                    snippet = snippet[:119].rstrip() + "…"
+                state["partial_text"] = snippet
+        elif status == "DONE":
+            content = entry.get("content")
+            if isinstance(content, str) and content.strip():
+                if step_idx >= ctx["latest_reply_step"]:
+                    ctx["latest_reply_step"] = step_idx
+                    state["final_reply"] = content.strip()
+
+
+def _finalize_scan_ctx(ctx: dict[str, Any]) -> dict[str, Any]:
+    state = dict(ctx["state"])
     if state["final_reply"] is not None:
         return state
-
-    if latest_planner_status == "CANCELED" and latest_planner_step >= latest_entry_step:
+    if ctx["latest_planner_status"] == "CANCELED" and ctx["latest_planner_step"] >= ctx["latest_entry_step"]:
         state["canceled"] = True
         return state
-
+    latest_entry = ctx["latest_entry"]
     if latest_entry is not None:
         etype = latest_entry.get("type")
         status = str(latest_entry.get("status") or "")
         if etype == "ERROR_MESSAGE" or (etype == "PLANNER_RESPONSE" and status == "ERROR"):
-            err_text = str(latest_entry.get("error") or latest_entry.get("content") or "unknown error").strip()
+            err_text = memory_store.redact_secrets(
+                str(latest_entry.get("error") or latest_entry.get("content") or "unknown error").strip()
+            )
             if len(err_text) > 500:
                 err_text = err_text[:499] + "…"
             state["terminal_error"] = {
-                "step_index": latest_entry_step,
+                "step_index": ctx["latest_entry_step"],
                 "error": err_text,
                 "retryable": "attempt " in err_text.lower(),
             }
     return state
+
+
+def _scan_transcript_incremental(path: str, ctx: dict[str, Any], *, allow_incomplete_eof: bool = False) -> dict[str, Any]:
+    try:
+        st = os.stat(path)
+        cur_inode = (st.st_dev, st.st_ino)
+        if ctx["inode"] != cur_inode or st.st_size < ctx["offset"]:
+            prev = int(ctx["prev_max_step"])
+            ctx.clear()
+            ctx.update(_init_scan_ctx(prev))
+            ctx["inode"] = cur_inode
+        if st.st_size > ctx["offset"]:
+            with open(path, "rb") as fh:
+                fh.seek(ctx["offset"])
+                while True:
+                    line_start = fh.tell()
+                    raw_b = fh.readline()
+                    if not raw_b:
+                        break
+                    if not raw_b.endswith(b"\n") and not allow_incomplete_eof:
+                        # Incomplete trailing line — retry on next poll
+                        ctx["offset"] = line_start
+                        break
+                    ctx["offset"] = fh.tell()
+                    raw = raw_b.decode("utf-8", errors="replace").rstrip("\r").strip()
+                    if not raw:
+                        continue
+                    try:
+                        entry = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(entry, dict):
+                        _apply_transcript_entry(ctx, entry)
+    except OSError:
+        pass
+    return _finalize_scan_ctx(ctx)
+
+
+def _scan_transcript_turn(path: str, prev_max_step: int) -> dict[str, Any]:
+    ctx = _init_scan_ctx(prev_max_step)
+    return _scan_transcript_incremental(path, ctx, allow_incomplete_eof=True)
 
 
 def _find_final_reply(path: str, prev_max_step: int) -> Optional[str]:
@@ -1222,6 +1671,8 @@ def _wait_for_transcript_reply(
 
     error_step_seen: Optional[int] = None
     error_first_seen_at = 0.0
+    scan_ctx = _init_scan_ctx(prev_max_step)
+    scan_path = ""
 
     def _set_status(st: str, err: str = "") -> None:
         if out_status is not None:
@@ -1249,7 +1700,10 @@ def _wait_for_transcript_reply(
 
             path = _transcript_path(conv_id, brain_dir=brain_dir)
             if path:
-                scan = _scan_transcript_turn(path, prev_max_step)
+                if path != scan_path:
+                    scan_ctx = _init_scan_ctx(prev_max_step)
+                    scan_path = path
+                scan = _scan_transcript_incremental(path, scan_ctx)
                 if scan["final_reply"] is not None:
                     _set_status("ok")
                     return str(scan["final_reply"])
@@ -1283,19 +1737,20 @@ def _wait_for_transcript_reply(
                     tool_suffix = f", инструмент: {scan['last_tool']}" if scan["last_tool"] else ""
                     progress_text = f"⏳ Выполняю задачу... (шагов: {scan['tool_count']}{tool_suffix})"
                     if _stream_preview_enabled() and scan.get("partial_text"):
-                        progress_text += f"\n💬 {scan['partial_text']}"
+                        progress_text += f"\n💬 {_redact_for_tg(str(scan['partial_text']), token)}"
                     if progress_msg_id is None:
-                        if message_thread_id is not None:
-                            progress_msg_id = _send_tg_message_with_id(
-                                token,
-                                chat_id,
-                                progress_text,
-                                message_thread_id=message_thread_id,
-                            )
-                        else:
-                            progress_msg_id = _send_tg_message_with_id(token, chat_id, progress_text)
-                        last_progress_text = progress_text
-                        last_progress_at = now
+                        if last_progress_at == 0.0 or (now - last_progress_at) >= progress_edit_interval_s:
+                            if message_thread_id is not None:
+                                progress_msg_id = _send_tg_message_with_id(
+                                    token,
+                                    chat_id,
+                                    progress_text,
+                                    message_thread_id=message_thread_id,
+                                )
+                            else:
+                                progress_msg_id = _send_tg_message_with_id(token, chat_id, progress_text)
+                            last_progress_text = progress_text
+                            last_progress_at = now
                     elif (
                         progress_text != last_progress_text
                         and (now - last_progress_at) >= progress_edit_interval_s
@@ -1371,15 +1826,18 @@ def _cancel_active_run(
     key = _session_key(chat_id, message_thread_id)
     with _ACTIVE_RUNS_LOCK:
         entry = _ACTIVE_RUNS.get(key)
-    if not entry:
-        return False
-    entry["cancel_event"].set()
-    proc = entry.get("proc")
-    if proc is not None and proc.poll() is None:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
+        if not entry:
+            return False
+        entry["cancel_event"].set()
+        proc = entry.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
     return True
 
 
@@ -1393,9 +1851,23 @@ def _run_agentapi(
     cancel_event: Optional[threading.Event] = None,
     run_entry: Optional[dict[str, Any]] = None,
     message_thread_id: Optional[int] = None,
+    persist_session: bool = True,
 ) -> tuple[str, Optional[str]]:
+    if cancel_event is not None and cancel_event.is_set():
+        return "Ожидание ответа остановлено по команде /stop.", conv_id
     active_model = _resolve_model(model)
+    safe_text = str(user_text or "").replace("\x00", "")
     prev_max_step = _read_max_step_index(conv_id) if conv_id else -1
+    if conv_id:
+        try:
+            loop_control.mark_headless(conv_id, source="telegram")
+        except Exception as exc:
+            _log(f"Failed to mark conversation {conv_id!r} headless: {exc}")
+            try:
+                loop_control.request_cancel(conv_id, reason="Failed to mark Telegram conversation headless.")
+            except Exception:
+                pass
+            return f"Ошибка безопасности: не удалось пометить сессию как headless ({exc}).", conv_id
     if conv_id:
         cmd = [
             "agentapi",
@@ -1404,7 +1876,7 @@ def _run_agentapi(
             f"--model={active_model}",
             "--",
             conv_id,
-            user_text,
+            safe_text,
         ]
     else:
         cmd = [
@@ -1412,29 +1884,151 @@ def _run_agentapi(
             "new-conversation",
             f"--model={active_model}",
             "--",
-            user_text,
+            safe_text,
         ]
 
-    res = subprocess.run(
+    proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=120,
+        encoding="utf-8",
+        errors="replace",
+        env=_clean_child_env({"HERMES_HEADLESS_MODE": "1"}),
+        start_new_session=True,
     )
-    if res.returncode != 0:
-        err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+    if run_entry is not None:
+        with _ACTIVE_RUNS_LOCK:
+            run_entry["proc"] = proc
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+
+    def _drain_api(stream: Any, target: list[str]) -> None:
+        if stream is None:
+            return
+        total = 0
+        try:
+            while True:
+                data = stream.read(65536)
+                if not data:
+                    break
+                if total < MAX_AGY_OUTPUT_BYTES:
+                    rem = MAX_AGY_OUTPUT_BYTES - total
+                    target.append(data[:rem])
+                    total += min(len(data), rem)
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_drain_api, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain_api, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+    def _clear_proc_ref() -> None:
+        if run_entry is not None:
+            with _ACTIVE_RUNS_LOCK:
+                if run_entry.get("proc") is proc:
+                    run_entry["proc"] = None
+
+    try:
+        deadline = time.monotonic() + 120.0
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                _clear_proc_ref()
+                _terminate_proc_group(proc)
+                t_out.join(timeout=1)
+                _, det_cancel = _extract_response_text("".join(out_chunks))
+                cancel_target = det_cancel or conv_id
+                if cancel_target:
+                    try:
+                        loop_control.mark_headless(cancel_target, source="telegram")
+                    except Exception:
+                        pass
+                    try:
+                        loop_control.request_cancel(
+                            cancel_target,
+                            reason="Остановлено пользователем через /stop в Telegram.",
+                        )
+                    except Exception:
+                        pass
+                return "Ожидание ответа остановлено по команде /stop.", conv_id
+            if time.monotonic() >= deadline:
+                _clear_proc_ref()
+                _terminate_proc_group(proc)
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=120)
+            if cancel_event is not None:
+                cancel_event.wait(timeout=0.1)
+            else:
+                time.sleep(0.1)
+        _clear_proc_ref()
+        proc.wait(timeout=2)
+    finally:
+        _clear_proc_ref()
+        if proc.poll() is None:
+            _terminate_proc_group(proc)
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        for t_thread, stream in ((t_out, proc.stdout), (t_err, proc.stderr)):
+            if stream is not None and not t_thread.is_alive():
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    stdout = "".join(out_chunks)
+    stderr = "".join(err_chunks)
+    _, detected_id = _extract_response_text(stdout or "")
+    if cancel_event is not None and cancel_event.is_set():
+        cancel_target = detected_id or conv_id
+        if cancel_target:
+            try:
+                loop_control.mark_headless(cancel_target, source="telegram")
+            except Exception:
+                pass
+            try:
+                loop_control.request_cancel(
+                    cancel_target,
+                    reason="Остановлено пользователем через /stop в Telegram.",
+                )
+            except Exception:
+                pass
+        return "Ожидание ответа остановлено по команде /stop.", conv_id
+    if proc.returncode != 0:
+        err = _redact_for_tg((stderr or stdout or f"exit {proc.returncode}").strip(), token)
         return f"Ошибка agentapi: {err}", conv_id
 
-    _, detected_id = _extract_response_text(res.stdout)
     new_conv_id = detected_id or conv_id
     if not new_conv_id:
         return "agentapi не вернул conversationId.", conv_id
 
     if run_entry is not None:
-        run_entry["conv_id"] = new_conv_id
+        with _ACTIVE_RUNS_LOCK:
+            run_entry["conv_id"] = new_conv_id
 
-    if new_conv_id != conv_id:
+    if cancel_event is not None and cancel_event.is_set():
+        try:
+            loop_control.mark_headless(new_conv_id, source="telegram")
+        except Exception:
+            pass
+        try:
+            loop_control.request_cancel(
+                new_conv_id,
+                reason="Остановлено пользователем через /stop в Telegram.",
+            )
+        except Exception:
+            pass
+        return "Ожидание ответа остановлено по команде /stop.", conv_id
+
+    try:
+        loop_control.mark_headless(new_conv_id, source="telegram")
+    except Exception as exc:
+        _log(f"Failed to mark new conversation {new_conv_id!r} headless: {exc}")
+        try:
+            loop_control.request_cancel(new_conv_id, reason="Failed to mark Telegram conversation headless.")
+        except Exception:
+            pass
+        return f"Ошибка безопасности: не удалось пометить новую сессию как headless ({exc}).", conv_id
+
+    if persist_session and new_conv_id != conv_id:
         key = _session_key(chat_id, message_thread_id)
         with _SESSIONS_LOCK:
             sessions[key] = new_conv_id
@@ -1454,57 +2048,163 @@ def _run_agentapi(
     return reply, new_conv_id
 
 
+def _terminate_proc_group(proc: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def _run_agy_cli(
     user_text: str,
     conv_id: Optional[str],
     model: str = DEFAULT_MODEL,
     cancel_event: Optional[threading.Event] = None,
     run_entry: Optional[dict[str, Any]] = None,
+    source: str = "telegram",
+    no_review: bool = False,
 ) -> tuple[str, Optional[str]]:
-    cmd = ["agy", "-p", user_text, "--output-format", "json", "--sandbox"]
+    if cancel_event is not None and cancel_event.is_set():
+        return "Выполнение agy остановлено по команде /stop.", conv_id
+    safe_prompt = str(user_text or "").replace("\x00", "")
+    if safe_prompt.startswith("-"):
+        safe_prompt = " " + safe_prompt
+    cmd = ["agy", "-p", safe_prompt, "--output-format", "json", "--sandbox"]
     if model:
         cmd.extend(["--model", _resolve_model(model)])
     if conv_id:
+        if not _is_valid_conv_id(conv_id):
+            return "Некорректный conversationId.", conv_id
+        try:
+            loop_control.mark_headless(conv_id, source=source)
+        except Exception as exc:
+            _log(f"Failed to mark agy conversation {conv_id!r} headless: {exc}")
+            return f"Ошибка безопасности: не удалось пометить сессию как headless ({exc}).", conv_id
         cmd.extend(["--conversation", conv_id])
 
+    extra_env = {"HERMES_HEADLESS_MODE": "1"}
+    if no_review or source == "cron":
+        extra_env["HERMES_NO_REVIEW"] = "1"
+    child_env = _clean_child_env(extra_env)
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=child_env,
+        start_new_session=True,
     )
     if run_entry is not None:
-        run_entry["proc"] = proc
+        with _ACTIVE_RUNS_LOCK:
+            run_entry["proc"] = proc
 
-    deadline = time.monotonic() + float(_reply_timeout_s())
-    while proc.poll() is None:
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+
+    def _drain(stream: Any, target: list[str]) -> None:
+        if stream is None:
+            return
+        total = 0
+        try:
+            while True:
+                data = stream.read(65536)
+                if not data:
+                    break
+                if total < MAX_AGY_OUTPUT_BYTES:
+                    remaining = MAX_AGY_OUTPUT_BYTES - total
+                    target.append(data[:remaining])
+                    total += min(len(data), remaining)
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    def _clear_proc_ref() -> None:
+        if run_entry is not None:
+            with _ACTIVE_RUNS_LOCK:
+                if run_entry.get("proc") is proc:
+                    run_entry["proc"] = None
+
+    try:
+        deadline = time.monotonic() + float(_reply_timeout_s())
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                _clear_proc_ref()
+                _terminate_proc_group(proc)
+                return "Выполнение agy остановлено по команде /stop.", conv_id
+            if time.monotonic() >= deadline:
+                _clear_proc_ref()
+                _terminate_proc_group(proc)
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=_reply_timeout_s())
+            if cancel_event is not None:
+                cancel_event.wait(timeout=0.25)
+            else:
+                time.sleep(0.25)
         if cancel_event is not None and cancel_event.is_set():
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            _clear_proc_ref()
+            _terminate_proc_group(proc)
             return "Выполнение agy остановлено по команде /stop.", conv_id
-        if time.monotonic() >= deadline:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=_reply_timeout_s())
-        if cancel_event is not None:
-            cancel_event.wait(timeout=0.25)
-        else:
-            time.sleep(0.25)
+        _clear_proc_ref()
+        proc.wait(timeout=2)
+    finally:
+        _clear_proc_ref()
+        if proc.poll() is None:
+            _terminate_proc_group(proc)
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        for t_thread, stream in ((t_out, proc.stdout), (t_err, proc.stderr)):
+            if stream is not None and not t_thread.is_alive():
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
-    stdout, stderr = proc.communicate()
-    if proc.returncode != 0:
-        err = (stderr or stdout or f"exit {proc.returncode}").strip()
-        return f"Ошибка agy: {err}", conv_id
-
+    stdout = "".join(out_chunks)
+    stderr = "".join(err_chunks)
     reply, detected_id = _extract_response_text(stdout or "")
-    return reply or "(пустой ответ от agy)", detected_id or conv_id
+    final_id = detected_id or conv_id
+    need_no_review = bool(no_review or source == "cron")
+    if final_id and _is_valid_conv_id(final_id):
+        try:
+            if not conv_id:
+                loop_control.mark_headless(final_id, source=source)
+            if need_no_review:
+                loop_control.mark_no_review(final_id)
+        except Exception as exc:
+            _log(f"Failed to write headless/no_review marker for agy conversation {final_id!r}: {exc}")
+            try:
+                loop_control.request_cancel(final_id, reason="Failed to mark agy conversation headless/no_review.")
+            except Exception:
+                pass
+            if proc.returncode == 0:
+                return f"Ошибка безопасности: не удалось пометить сессию agy ({exc}).", conv_id
+    if proc.returncode != 0:
+        err = _redact_token((stderr or stdout or f"exit {proc.returncode}").strip(), os.environ.get("TELEGRAM_BOT_TOKEN", ""))
+        return f"Ошибка agy: {err}", conv_id
+    return reply or "(пустой ответ от agy)", final_id
 
 
 def _handle_stop_command(
@@ -1582,14 +2282,14 @@ def _handle_sessions_command(
             cid = str(item.get("conv_id") or "")
             mark = "*" if cid == active_conv else " "
             short_id = cid[:8] + ("…" if len(cid) > 8 else "")
-            preview = str(item.get("preview") or "").strip()
+            preview = _redact_for_tg(str(item.get("preview") or "").strip(), token)
             suffix = f" — {preview}" if preview else ""
             lines.append(f"{i}. [{mark}] {short_id}{suffix}")
         _emit_tg_message(token, chat_id, "\n".join(lines), message_thread_id=message_thread_id)
         return
 
     chosen = ""
-    if target.isdigit():
+    if target.isascii() and target.isdigit() and len(target) <= 6:
         idx = int(target) - 1
         if 0 <= idx < len(hist_list):
             chosen = str(hist_list[idx].get("conv_id") or "")
@@ -1605,8 +2305,10 @@ def _handle_sessions_command(
             ]
             if len(prefix_matches) == 1:
                 chosen = prefix_matches[0]
-            elif len(target) >= 8:
-                chosen = target
+            elif _is_valid_conv_id(target) and not _is_falsy(os.environ.get("TELEGRAM_ALLOW_EXTERNAL_SWITCH", "0")):
+                tpath = _transcript_path(target)
+                if tpath and os.path.isfile(tpath):
+                    chosen = target
 
     if not chosen:
         _emit_tg_message(
@@ -1708,7 +2410,7 @@ def _handle_cron_command(
         )
     except Exception as exc:
         _emit_tg_message(
-            token, chat_id, f"Ошибка /cron: {exc}", message_thread_id=message_thread_id
+            token, chat_id, f"Ошибка /cron: {_redact_token(str(exc), token)}", message_thread_id=message_thread_id
         )
 
 
@@ -1792,8 +2494,27 @@ def _handle_backend_command(
         )
     except Exception as exc:
         _emit_tg_message(
-            token, chat_id, f"Ошибка /backend: {exc}", message_thread_id=message_thread_id
+            token, chat_id, f"Ошибка /backend: {_redact_token(str(exc), token)}", message_thread_id=message_thread_id
         )
+
+
+def _is_failed_reply_text(reply: str) -> bool:
+    head = (reply or "").strip()
+    return (
+        head.startswith("Ошибка agentapi:")
+        or head.startswith("Ошибка agy:")
+        or head.startswith("Ошибка выполнения")
+        or head.startswith("Ошибка вызова backend")
+        or head.startswith("agentapi не вернул conversationId")
+        or head.startswith("Ошибка безопасности")
+        or head.startswith("Некорректный conversationId")
+        or head.startswith("Не найден ни agentapi")
+        or head.startswith("Ожидание ответа остановлено")
+        or head.startswith("Выполнение agy остановлено")
+        or head.startswith("Задача была отменена")
+        or head.startswith("Ответ ещё формируется или превышен таймаут")
+        or head.startswith("Превышен таймаут")
+    )
 
 
 def _perform_session_rollover(
@@ -1813,45 +2534,104 @@ def _perform_session_rollover(
         "2) Верни компактное handoff-резюме (не больше 12 строк): текущая задача, "
         "что уже сделано, ключевые решения/файлы и следующий шаг."
     )
-    if backend == "agentapi":
-        api_kwargs: dict[str, Any] = {
-            "token": token,
-            "chat_id": chat_id,
-            "user_text": handoff_prompt,
-            "conv_id": old_conv_id,
-            "sessions": sessions,
-            "model": active_model,
-        }
-        if message_thread_id is not None:
-            api_kwargs["message_thread_id"] = message_thread_id
-        summary, _ = _run_agentapi(**api_kwargs)
-    elif backend == "agy":
-        summary, _ = _run_agy_cli(handoff_prompt, old_conv_id, model=active_model)
-    else:
-        return None
+    if old_conv_id:
+        loop_control.clear_cancel(old_conv_id)
+    run_entry = _register_active_run(chat_id, old_conv_id, message_thread_id=message_thread_id)
+    try:
+        if backend == "agentapi":
+            api_kwargs: dict[str, Any] = {
+                "token": token,
+                "chat_id": chat_id,
+                "user_text": handoff_prompt,
+                "conv_id": old_conv_id,
+                "sessions": sessions,
+                "model": active_model,
+                "cancel_event": run_entry["cancel_event"],
+                "run_entry": run_entry,
+            }
+            if message_thread_id is not None:
+                api_kwargs["message_thread_id"] = message_thread_id
+            summary, _ = _run_agentapi(**api_kwargs)
+        elif backend == "agy":
+            summary, _ = _run_agy_cli(
+                handoff_prompt,
+                old_conv_id,
+                model=active_model,
+                cancel_event=run_entry["cancel_event"],
+                run_entry=run_entry,
+            )
+        else:
+            return None
 
-    seed_prompt = (
-        f"[Continued from previous session {old_conv_id}]\n"
-        f"{summary.strip()}\n\n"
-        "Кратко подтверди, что контекст загружен и готов продолжать."
-    )
-    if backend == "agentapi":
-        new_kwargs: dict[str, Any] = {
-            "token": token,
-            "chat_id": chat_id,
-            "user_text": seed_prompt,
-            "conv_id": None,
-            "sessions": sessions,
-            "model": active_model,
-        }
-        if message_thread_id is not None:
-            new_kwargs["message_thread_id"] = message_thread_id
-        new_reply, new_conv_id = _run_agentapi(**new_kwargs)
-    else:
-        new_reply, new_conv_id = _run_agy_cli(seed_prompt, None, model=active_model)
+        if run_entry["cancel_event"].is_set() or not (summary or "").strip() or _is_failed_reply_text(summary):
+            safe_sum = _redact_for_tg((summary or "").strip(), token)[:200]
+            _emit_tg_message(
+                token,
+                chat_id,
+                f"Перенос контекста отменён (исходная сессия сохранена): {safe_sum}",
+                message_thread_id=message_thread_id,
+            )
+            return None
 
-    if not new_conv_id:
+        seed_prompt = (
+            f"[Continued from previous session {old_conv_id}]\n"
+            f"{summary.strip()}\n\n"
+            "Кратко подтверди, что контекст загружен и готов продолжать."
+        )
+        if backend == "agentapi":
+            new_kwargs: dict[str, Any] = {
+                "token": token,
+                "chat_id": chat_id,
+                "user_text": seed_prompt,
+                "conv_id": None,
+                "sessions": sessions,
+                "model": active_model,
+                "cancel_event": run_entry["cancel_event"],
+                "run_entry": run_entry,
+                "persist_session": False,
+            }
+            if message_thread_id is not None:
+                new_kwargs["message_thread_id"] = message_thread_id
+            new_reply, new_conv_id = _run_agentapi(**new_kwargs)
+        else:
+            new_reply, new_conv_id = _run_agy_cli(
+                seed_prompt,
+                None,
+                model=active_model,
+                cancel_event=run_entry["cancel_event"],
+                run_entry=run_entry,
+            )
+
+        if run_entry["cancel_event"].is_set() or not new_conv_id or _is_failed_reply_text(new_reply):
+            with _SESSIONS_LOCK:
+                sessions[key] = old_conv_id
+            _save_sessions(sessions)
+            safe_new = _redact_for_tg((new_reply or "").strip(), token)[:200]
+            _emit_tg_message(
+                token,
+                chat_id,
+                f"Не удалось создать новую сессию при переносе (исходная сессия сохранена): {safe_new}",
+                message_thread_id=message_thread_id,
+            )
+            return None
+    except Exception as exc:
+        with _SESSIONS_LOCK:
+            sessions[key] = old_conv_id
+        try:
+            _save_sessions(sessions)
+        except Exception:
+            pass
+        safe_exc = _redact_for_tg(str(exc), token)[:200]
+        _emit_tg_message(
+            token,
+            chat_id,
+            f"Ошибка при переносе контекста (исходная сессия сохранена): {safe_exc}",
+            message_thread_id=message_thread_id,
+        )
         return None
+    finally:
+        _clear_active_run(chat_id, run_entry, message_thread_id=message_thread_id)
+
     with _SESSIONS_LOCK:
         sessions[key] = new_conv_id
     _save_sessions(sessions)
@@ -1865,7 +2645,7 @@ def _perform_session_rollover(
     _emit_tg_message(
         token,
         chat_id,
-        f"{prefix} завершён.\nНовая сессия: {new_conv_id}\n\n{new_reply}",
+        f"{prefix} завершён.\nНовая сессия: {new_conv_id}\n\n{_redact_for_tg(new_reply, token)}",
         message_thread_id=message_thread_id,
     )
     return new_conv_id
@@ -1924,6 +2704,30 @@ def _handle_message(
         )
         return
 
+    if stripped == "/status":
+        key = _session_key(chat_id, message_thread_id)
+        default_model = _default_model()
+        with _SESSIONS_LOCK:
+            conv = sessions.get(key) or "(не создан)"
+            active_model = models.get(key) or default_model
+        active = _get_active_run_summary(chat_id, message_thread_id=message_thread_id)
+        active_str = f"выполняется ({active['elapsed_s']}с)" if active else "свободен"
+        topic_line = f"Topic: {message_thread_id}\n" if message_thread_id is not None else ""
+        _emit_tg_message(
+            token,
+            chat_id,
+            f"Backend: {backend}\n"
+            f"Model: {active_model}\n"
+            f"{topic_line}"
+            f"Conversation: {conv}\n"
+            f"Debounce: {_debounce_window_s():.1f}с\n"
+            f"Progress updates: {'on' if _progress_updates_enabled() else 'off'}\n"
+            f"Outbound media: {'on' if _outbound_media_enabled() else 'off'}\n"
+            f"Task: {active_str}",
+            message_thread_id=message_thread_id,
+        )
+        return
+
     lock = _get_chat_lock(chat_id, message_thread_id=message_thread_id)
     with lock:
         key = _session_key(chat_id, message_thread_id)
@@ -1967,7 +2771,16 @@ def _handle_message(
                     message_thread_id=message_thread_id,
                 )
                 return
-            resolved = _resolve_model(arg)
+            try:
+                resolved = _resolve_model(arg)
+            except ValueError as exc:
+                _emit_tg_message(
+                    token,
+                    chat_id,
+                    f"Некорректное имя модели: {exc}",
+                    message_thread_id=message_thread_id,
+                )
+                return
             with _SESSIONS_LOCK:
                 models[key] = resolved
             _save_models(models)
@@ -1983,6 +2796,7 @@ def _handle_message(
             with _SESSIONS_LOCK:
                 sessions.pop(key, None)
             _save_sessions(sessions)
+            _record_chat_prompt(chat_id, "", message_thread_id=message_thread_id)
             _emit_tg_message(
                 token,
                 chat_id,
@@ -2138,11 +2952,11 @@ def _handle_message(
         finally:
             _clear_active_run(chat_id, run_entry, message_thread_id=message_thread_id)
 
-        if new_conv_id and new_conv_id != conv_id:
+        if new_conv_id and new_conv_id != conv_id and not _is_failed_reply_text(reply):
             with _SESSIONS_LOCK:
                 sessions[key] = new_conv_id
             _save_sessions(sessions)
-        if new_conv_id:
+        if new_conv_id and not _is_failed_reply_text(reply):
             _record_session_entry(
                 chat_id,
                 new_conv_id,
@@ -2150,11 +2964,12 @@ def _handle_message(
                 message_thread_id=message_thread_id,
             )
 
+        safe_reply = memory_store.redact_secrets(_redact_token(reply, token))
         if _outbound_media_enabled():
-            clean_reply, media_paths = _extract_outbound_media(reply)
+            clean_reply, media_paths = _extract_outbound_media(safe_reply)
             if clean_reply or not media_paths:
                 _emit_tg_message(
-                    token, chat_id, clean_reply or reply, message_thread_id=message_thread_id
+                    token, chat_id, clean_reply or safe_reply, message_thread_id=message_thread_id
                 )
             for mpath in media_paths:
                 ok, err = _send_tg_file(
@@ -2168,10 +2983,15 @@ def _handle_message(
                         message_thread_id=message_thread_id,
                     )
         else:
-            _emit_tg_message(token, chat_id, reply, message_thread_id=message_thread_id)
+            _emit_tg_message(token, chat_id, safe_reply, message_thread_id=message_thread_id)
 
         rollover_limit = _rollover_tokens_threshold()
-        if new_conv_id and rollover_limit > 0:
+        if (
+            new_conv_id
+            and rollover_limit > 0
+            and not run_entry["cancel_event"].is_set()
+            and not _is_failed_reply_text(reply)
+        ):
             ctx_tokens = _read_conv_context_tokens(new_conv_id)
             if ctx_tokens >= rollover_limit:
                 _perform_session_rollover(
@@ -2193,11 +3013,11 @@ def main() -> int:
     backend = _detect_backend()
 
     errors: list[str] = []
-    if not token:
-        errors.append("TELEGRAM_BOT_TOKEN is missing or empty.")
+    if not token or (token.startswith("${") and token.endswith("}")):
+        errors.append("TELEGRAM_BOT_TOKEN is missing, empty, or an unexpanded placeholder.")
     allowed_ids: set[int] = set()
-    if not allowed_raw:
-        errors.append("TELEGRAM_ALLOWED_USER_IDS is missing or empty (allowlist required).")
+    if not allowed_raw or (allowed_raw.startswith("${") and allowed_raw.endswith("}")):
+        errors.append("TELEGRAM_ALLOWED_USER_IDS is missing, empty, or an unexpanded placeholder (allowlist required).")
     else:
         try:
             allowed_ids = _parse_allowed_ids(allowed_raw)
@@ -2205,6 +3025,17 @@ def main() -> int:
                 errors.append("TELEGRAM_ALLOWED_USER_IDS resolved to an empty allowlist.")
         except ValueError as exc:
             errors.append(str(exc))
+
+    allowed_chat_ids_raw = os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "").strip()
+    allowed_chat_ids: set[int] = set()
+    if allowed_chat_ids_raw:
+        for part in allowed_chat_ids_raw.split(","):
+            tok = part.strip()
+            if tok:
+                try:
+                    allowed_chat_ids.add(int(tok))
+                except ValueError:
+                    errors.append(f"Invalid numeric ID in TELEGRAM_ALLOWED_CHAT_IDS: {tok!r}")
 
     if check_only:
         status = {
@@ -2267,6 +3098,17 @@ def main() -> int:
             message_thread_id=message_thread_id,
         )
 
+    allow_groups = not _is_falsy(os.environ.get("TELEGRAM_ALLOW_GROUPS", "0"))
+
+    stop_event = threading.Event()
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        _log(f"Received signal {signum}, shutting down gracefully.")
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
     debouncer = ChatDebouncer(
         window_s=debounce_s,
         max_wait_s=max_debounce_s,
@@ -2274,7 +3116,8 @@ def main() -> int:
         on_flush_with_thread=_on_debounced_topic,
     )
 
-    while True:
+    media_sem = threading.Semaphore(4)
+    while not stop_event.is_set():
         try:
             resp = _tg_api(
                 token,
@@ -2283,52 +3126,116 @@ def main() -> int:
                 timeout=POLL_TIMEOUT_S + 10,
             )
             if not resp.get("ok"):
-                _log(f"getUpdates returned ok=false: {resp}")
-                time.sleep(3)
+                _log(f"getUpdates returned ok=false: {_redact_token(str(resp), token)}")
+                stop_event.wait(3)
                 continue
-            for update in resp.get("result", []):
-                update_id = int(update.get("update_id", 0))
-                if update_id >= offset:
-                    offset = update_id + 1
-                msg = update.get("message")
-                if not isinstance(msg, dict):
+            updates = resp.get("result")
+            if not isinstance(updates, list):
+                stop_event.wait(3)
+                continue
+            bot_username = _BOT_USERNAME_CACHE.get(token, "")
+            if not bot_username:
+                try:
+                    me = _tg_api(token, "getMe", {}, timeout=10)
+                    if isinstance(me, dict) and me.get("ok") and isinstance(me.get("result"), dict):
+                        bot_username = str(me["result"].get("username") or "").strip()
+                        if bot_username:
+                            _BOT_USERNAME_CACHE[token] = bot_username
+                except urllib.error.HTTPError as exc:
+                    _close_http_error(exc)
+                except Exception:
+                    pass
+            for update in updates:
+                if not isinstance(update, dict):
                     continue
-                sender = msg.get("from") or {}
-                sender_id = sender.get("id")
-                if sender_id not in allowed_ids:
+                raw_uid = update.get("update_id")
+                if not isinstance(raw_uid, int) or isinstance(raw_uid, bool):
                     continue
-                chat = msg.get("chat") or {}
-                chat_id = chat.get("id")
-                if not isinstance(chat_id, int):
-                    continue
-                raw_tid = msg.get("message_thread_id")
-                thread_id = raw_tid if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) else None
-                incoming = _extract_incoming_message(token, msg)
-                if not incoming:
-                    continue
-                _route_incoming_message(
-                    token,
-                    backend,
-                    sessions,
-                    models,
-                    chat_id,
-                    incoming,
-                    debouncer,
-                    message_thread_id=thread_id,
-                )
+                if raw_uid >= offset:
+                    offset = raw_uid + 1
+                try:
+                    msg = update.get("message")
+                    if not isinstance(msg, dict):
+                        continue
+                    sender = msg.get("from") or {}
+                    sender_id = sender.get("id")
+                    if not isinstance(sender_id, int) or isinstance(sender_id, bool) or sender_id not in allowed_ids:
+                        continue
+                    chat = msg.get("chat") or {}
+                    chat_id = chat.get("id")
+                    if not isinstance(chat_id, int) or isinstance(chat_id, bool):
+                        continue
+                    chat_type = str(chat.get("type") or "").lower()
+                    if chat_type != "private":
+                        if not chat_type:
+                            continue
+                        if allowed_chat_ids and chat_id not in allowed_chat_ids:
+                            continue
+                        if not allowed_chat_ids and not allow_groups:
+                            continue
+                    raw_text = str(msg.get("text") or "").strip()
+                    if chat_type != "private" and _is_command_for_other_bot(raw_text, bot_username):
+                        continue
+                    raw_tid = msg.get("message_thread_id")
+                    thread_id = raw_tid if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) else None
+                    has_media = any(
+                        msg.get(k) for k in ("photo", "document", "voice", "audio")
+                    )
+                    if has_media and not raw_text.startswith("/"):
+                        def _async_media(
+                            _msg: dict[str, Any] = msg,
+                            _cid: int = chat_id,
+                            _tid: Optional[int] = thread_id,
+                            _sem: threading.Semaphore = media_sem,
+                        ) -> None:
+                            with _sem:
+                                try:
+                                    inc = _extract_incoming_message(token, _msg)
+                                    if inc:
+                                        _route_incoming_message(
+                                            token, backend, sessions, models, _cid, inc, debouncer, message_thread_id=_tid
+                                        )
+                                except Exception as media_exc:
+                                    _log(f"Media handling error for chat {_cid}: {_redact_token(str(media_exc), token)}")
+
+                        threading.Thread(target=_async_media, daemon=True).start()
+                    else:
+                        incoming = _extract_incoming_message(token, msg)
+                        if not incoming:
+                            continue
+                        _route_incoming_message(
+                            token,
+                            backend,
+                            sessions,
+                            models,
+                            chat_id,
+                            incoming,
+                            debouncer,
+                            message_thread_id=thread_id,
+                        )
+                except Exception as upd_exc:
+                    _log(f"Update {raw_uid} handling error: {_redact_token(str(upd_exc), token)}")
             if offset != saved_offset:
                 _save_offset(offset)
                 saved_offset = offset
         except KeyboardInterrupt:
             _log("Stopping on keyboard interrupt.")
-            debouncer.flush_all()
-            return 0
+            break
         except urllib.error.HTTPError as exc:
-            _log(f"Telegram HTTP error {exc.code}: {exc.reason}")
-            time.sleep(5)
+            try:
+                wait_s = _extract_retry_after(exc) if exc.code == 429 else 5.0
+                _log(f"Telegram HTTP error {exc.code}: {_redact_token(str(exc.reason), token)}")
+            finally:
+                _close_http_error(exc)
+            stop_event.wait(wait_s)
         except Exception as exc:
             _log(f"Polling error: {_redact_token(str(exc), token)}")
-            time.sleep(3)
+            stop_event.wait(3)
+    try:
+        debouncer.flush_all()
+    except Exception:
+        pass
+    return 0
 
 
 if __name__ == "__main__":
