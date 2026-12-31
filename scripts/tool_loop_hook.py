@@ -23,10 +23,12 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import sys
 from typing import Any, Optional
 
@@ -34,7 +36,10 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import _fs_utils  # noqa: E402
 import exec_backends  # noqa: E402
+import loop_control  # noqa: E402
+import safety_gate  # noqa: E402
 import skill_store  # noqa: E402
 
 DEFAULT_STATE_FILE = os.path.expanduser(
@@ -42,52 +47,6 @@ DEFAULT_STATE_FILE = os.path.expanduser(
 )
 MAX_STATE_ENTRIES = 200
 DEFAULT_STUCK_LOOP_THRESHOLD = 3
-
-_DENY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    (
-        "catastrophic recursive delete on root/home directory",
-        re.compile(
-            r"(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*)\s+(?:/(?:\*|\s|$|[;&|])|~(?:/|\s|$|[;&|])|\$HOME(?:/|\s|$|[;&|]))"
-        ),
-    ),
-    (
-        "shell fork bomb",
-        re.compile(r":\(\)\s*\{.*:\|:.*\}"),
-    ),
-    (
-        "raw filesystem format (mkfs)",
-        re.compile(r"\bmkfs\.[a-z0-9]+\b", re.I),
-    ),
-    (
-        "raw block device overwrite (dd of=/dev/...)",
-        re.compile(r"\bdd\b[^\n]*\bof=/dev/(?:disk|sd|nvme|hd)", re.I),
-    ),
-]
-
-_FORCE_ASK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    (
-        "remote script piped directly into shell/interpreter",
-        re.compile(r"\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python3?)\b", re.I),
-    ),
-    (
-        "destructive git push (--force) or git reset --hard",
-        re.compile(
-            r"\bgit\s+push\b[^\n]*(?:--force\b|--force-with-lease\b|\s-f(?:\s|$))|\bgit\s+reset\s+--hard\b",
-            re.I,
-        ),
-    ),
-    (
-        "global recursive chmod 777",
-        re.compile(r"\bchmod\s+-R\s+777\b", re.I),
-    ),
-    (
-        "potential network transfer of sensitive key/env file",
-        re.compile(
-            r"\b(?:curl|wget|nc|ncat|scp)\b[^\n]*(?:\.ssh/|\.aws/|\.gnupg/|\.env\b|\.pem\b|\.key\b)",
-            re.I,
-        ),
-    ),
-]
 
 
 def _is_truthy(val: str) -> bool:
@@ -143,38 +102,328 @@ def _save_state(path: str, state: dict[str, Any]) -> None:
             reverse=True,
         )[:MAX_STATE_ENTRIES]
         state = dict(ordered)
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    _fs_utils.atomic_write_json(path, state, mode=0o600)
 
 
-def _check_safety_gate(command: str) -> tuple[str, str]:
-    if _is_truthy(os.environ.get("HERMES_DISABLE_SAFETY_GATE", "0")):
-        return "", ""
-    for label, pattern in _DENY_PATTERNS:
-        if pattern.search(command):
-            return "deny", f"Hermes Safety Gate blocked command ({label})."
-    for label, pattern in _FORCE_ASK_PATTERNS:
-        if pattern.search(command):
-            return "force_ask", f"Hermes Safety Gate requires confirmation ({label})."
-    return "", ""
+def _check_safety_gate(command: str, conv_id: str = "") -> tuple[str, str]:
+    headless = loop_control.is_headless(conv_id) if conv_id else loop_control.is_headless("default")
+    return safety_gate.check_command(command, headless=headless)
 
 
-def _build_auto_route_command(command: str, profile: str) -> str:
+def _auto_route_session_id(conv_id: str, profile: str) -> str:
+    digest = hashlib.sha256(f"{conv_id}::{profile}".encode("utf-8")).hexdigest()[:12]
+    safe_prof = re.sub(r"[^a-z0-9_-]+", "-", (profile or "p").lower()).strip("-_")[:24] or "p"
+    return f"ar-{safe_prof}-{digest}"
+
+
+_SHELL_SEP_TOKENS = set(safety_gate._SHELL_SEPS)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_WRAPPER_CMDS = set(safety_gate._LEADING_WRAPPERS)
+_CANONICAL_EB_PATH = os.path.realpath(os.path.join(_SCRIPT_DIR, "exec_backends.py"))
+_TRUSTED_PYTHON_NAME_RE = re.compile(r"^python3?(?:\.\d+)*$")
+
+
+def _lex_shell_tokens(cmd: str) -> Optional[list[str]]:
+    pairs = safety_gate.lex_shell_tokens(cmd)
+    if pairs is None:
+        return None
+    return [tok for tok, _ in pairs]
+
+
+def _is_trusted_python_tok(tok: str) -> bool:
+    clean = tok.lstrip("\\")
+    base = os.path.basename(clean).lower()
+    if not _TRUSTED_PYTHON_NAME_RE.fullmatch(base):
+        return False
+    if os.sep in clean:
+        real = os.path.realpath(os.path.expanduser(clean))
+    else:
+        resolved = shutil.which(clean)
+        if not resolved:
+            return False
+        real = os.path.realpath(resolved)
+    if real == os.path.realpath(sys.executable):
+        return True
+    return exec_backends._is_trusted_system_python_path(real)
+
+
+def _parse_exec_backends_segment_info(tokens: list[str], *, strict_canonical: bool = False) -> dict[str, Any]:
+    """Inspect a single simple command segment for `exec_backends.py --exec-profile ...`."""
+    empty = {
+        "is_eb": False,
+        "decoded_b64": None,
+        "bad_b64": False,
+        "profile": "",
+        "state_file": "",
+        "has_precheck_sig": False,
+        "has_protected_env": False,
+        "has_env_mod": False,
+    }
+    has_protected_env = False
+    has_env_mod = False
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        m_env = _ENV_ASSIGN_RE.match(tok)
+        if m_env:
+            has_env_mod = True
+            if tok.split("=", 1)[0].strip("\"'").startswith("HERMES_"):
+                has_protected_env = True
+            idx += 1
+            continue
+        base = os.path.basename(tok.lstrip("\\")).lower()
+        if base in _WRAPPER_CMDS:
+            if strict_canonical and base != "env":
+                # Never exempt wrapper-prefixed calls (e.g. sudo/timeout/setsid/busybox) from auto_route
+                return empty
+            idx += 1
+            if base in ("then", "do", "else", "elif", "!"):
+                continue
+            idx, _, assigns, unsets, env_mod = safety_gate._consume_wrapper_opts(base, tokens, idx)
+            if env_mod:
+                has_env_mod = True
+            for a in assigns:
+                if a.split("=", 1)[0].strip("\"'").startswith("HERMES_"):
+                    has_protected_env = True
+            for u in unsets:
+                if u.startswith("HERMES_"):
+                    has_protected_env = True
+            continue
+        break
+    if idx >= len(tokens):
+        return empty
+    script_idx = -1
+    raw_first = tokens[idx].lstrip("\\")
+    cur_base = os.path.basename(raw_first).lower()
+    if cur_base == "exec_backends.py":
+        if strict_canonical:
+            if os.path.realpath(os.path.expanduser(raw_first)) != _CANONICAL_EB_PATH:
+                return empty
+        script_idx = idx
+    elif _TRUSTED_PYTHON_NAME_RE.fullmatch(cur_base) or (not strict_canonical and cur_base.startswith("python")):
+        if strict_canonical and not _is_trusted_python_tok(raw_first):
+            return empty
+        j = idx + 1
+        while j < len(tokens) and tokens[j].startswith("-") and tokens[j] != "--":
+            opt = tokens[j]
+            if opt in ("-W", "-X", "--check-hash-based-pycs") and j + 1 < len(tokens):
+                j += 2
+            elif opt == "-m" and j + 1 < len(tokens):
+                if strict_canonical:
+                    # Never exempt `-m exec_backends` from auto_route (could import from cwd)
+                    return empty
+                mod_name = tokens[j + 1].lower()
+                if mod_name in ("exec_backends", "scripts.exec_backends"):
+                    script_idx = j + 1
+                else:
+                    return empty
+                break
+            elif opt == "-c":
+                return empty
+            elif opt.startswith("-") and not opt.startswith("--") and len(opt) > 2:
+                flags = opt[1:]
+                p = 0
+                stop_cluster = False
+                while p < len(flags):
+                    ch = flags[p]
+                    if ch == "c":
+                        return empty
+                    if ch == "m":
+                        if strict_canonical:
+                            return empty
+                        attached = flags[p + 1 :]
+                        if attached:
+                            mod_name = attached.lower()
+                            if mod_name in ("exec_backends", "scripts.exec_backends"):
+                                script_idx = j
+                            else:
+                                return empty
+                        elif j + 1 < len(tokens):
+                            mod_name = tokens[j + 1].lower()
+                            if mod_name in ("exec_backends", "scripts.exec_backends"):
+                                script_idx = j + 1
+                            else:
+                                return empty
+                        else:
+                            return empty
+                        stop_cluster = True
+                        break
+                    if ch in ("W", "X"):
+                        if p + 1 < len(flags):
+                            j += 1
+                        elif j + 1 < len(tokens):
+                            j += 2
+                        else:
+                            j += 1
+                        stop_cluster = True
+                        break
+                    p += 1
+                if script_idx >= 0:
+                    break
+                if not stop_cluster:
+                    j += 1
+            else:
+                j += 1
+        if script_idx < 0 and j < len(tokens) and tokens[j] == "--":
+            j += 1
+        if script_idx < 0 and j < len(tokens):
+            cand = tokens[j]
+            if os.path.basename(cand).lower() == "exec_backends.py":
+                if strict_canonical and os.path.realpath(os.path.expanduser(cand)) != _CANONICAL_EB_PATH:
+                    return empty
+                script_idx = j
+    if script_idx < 0:
+        return empty
+
+    rest = tokens[script_idx + 1 :]
+    exec_profiles: list[str] = []
+    b64_vals: list[str] = []
+    state_files: list[str] = []
+    precheck_sigs: list[str] = []
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--":
+            break
+        key = tok.split("=", 1)[0]
+        if key == "--exec-profile" or (key.startswith("--exec-p") and "--exec-profile".startswith(key)):
+            if "=" in tok:
+                exec_profiles.append(tok.split("=", 1)[1])
+            elif i + 1 < len(rest):
+                exec_profiles.append(rest[i + 1])
+                i += 1
+            else:
+                return {**empty, "is_eb": True, "bad_b64": True}
+        elif key == "--b64" or (key.startswith("--b6") and "--b64".startswith(key)):
+            if "=" in tok:
+                b64_vals.append(tok.split("=", 1)[1])
+            elif i + 1 < len(rest):
+                b64_vals.append(rest[i + 1])
+                i += 1
+            else:
+                return {**empty, "is_eb": True, "bad_b64": True}
+        elif key == "--state-file" or (key.startswith("--state-f") and "--state-file".startswith(key)):
+            if "=" in tok:
+                state_files.append(tok.split("=", 1)[1])
+            elif i + 1 < len(rest):
+                state_files.append(rest[i + 1])
+                i += 1
+            else:
+                return {**empty, "is_eb": True, "bad_b64": True}
+        elif key == "--precheck-sig" or (key.startswith("--precheck-s") and "--precheck-sig".startswith(key)):
+            if "=" in tok:
+                precheck_sigs.append(tok.split("=", 1)[1])
+            elif i + 1 < len(rest):
+                precheck_sigs.append(rest[i + 1])
+                i += 1
+        i += 1
+
+    if not exec_profiles:
+        return empty
+    if len(exec_profiles) > 1 or len(b64_vals) > 1 or len(state_files) > 1:
+        return {**empty, "is_eb": True, "bad_b64": True, "profile": exec_profiles[0]}
+    decoded: Optional[str] = None
+    if b64_vals:
+        try:
+            decoded = base64.b64decode(b64_vals[0].encode("ascii"), validate=True).decode("utf-8")
+        except Exception:
+            return {**empty, "is_eb": True, "bad_b64": True, "profile": exec_profiles[0]}
+    return {
+        "is_eb": True,
+        "decoded_b64": decoded,
+        "bad_b64": False,
+        "profile": exec_profiles[0],
+        "state_file": state_files[0] if state_files else "",
+        "has_precheck_sig": bool(precheck_sigs and precheck_sigs[0]),
+        "has_protected_env": has_protected_env,
+        "has_env_mod": has_env_mod,
+    }
+
+
+def _parse_exec_backends_segment(tokens: list[str]) -> tuple[bool, Optional[str], bool]:
+    info = _parse_exec_backends_segment_info(tokens)
+    return bool(info["is_eb"]), info["decoded_b64"], bool(info["bad_b64"])
+
+
+def _is_direct_exec_backends_invocation_info(cmd: str) -> dict[str, Any]:
+    empty = {
+        "is_eb": False,
+        "decoded_b64": None,
+        "bad_b64": False,
+        "profile": "",
+        "state_file": "",
+        "has_precheck_sig": False,
+        "has_protected_env": False,
+        "has_env_mod": False,
+    }
+    if any(sep in cmd for sep in ("\n", "\r", "`", "$(", "<(", ">(")):
+        return empty
+    pairs = safety_gate.lex_shell_tokens(cmd)
+    if not pairs:
+        return empty
+    # Reject ANY unquoted shell separator/redirection (`&>`, `&>>`, `>|`, `|&`, `<>`, `<<<`, `;`, etc.)
+    if any(is_sep for _, is_sep in pairs):
+        return empty
+    tokens = [tok for tok, _ in pairs]
+    return _parse_exec_backends_segment_info(tokens, strict_canonical=True)
+
+
+def _is_direct_exec_backends_invocation(cmd: str) -> tuple[bool, Optional[str], bool]:
+    info = _is_direct_exec_backends_invocation_info(cmd)
+    return bool(info["is_eb"]), info["decoded_b64"], bool(info["bad_b64"])
+
+
+def _extract_embedded_exec_backends_b64(cmd: str) -> tuple[list[str], bool]:
+    """Extract all `--b64` payloads from compound/chained `exec_backends.py` invocations."""
+    decoded_list: list[str] = []
+    bad = False
+    norm_cmd = re.sub(r"\\\r?\n", "", cmd)
+    candidates = safety_gate._extract_command_views(norm_cmd)
+    for chunk in candidates:
+        pairs = safety_gate.lex_shell_tokens(chunk)
+        if not pairs:
+            continue
+        for seg in safety_gate._split_segments(pairs):
+            info = _parse_exec_backends_segment_info(seg, strict_canonical=False)
+            if info["is_eb"]:
+                if info["bad_b64"]:
+                    bad = True
+                elif info["decoded_b64"]:
+                    decoded_list.append(info["decoded_b64"])
+    return decoded_list, bad
+
+
+def _build_auto_route_command(
+    command: str,
+    profile: str,
+    session_id: str = "",
+    conv_id: str = "",
+    prechecked: bool = True,
+) -> str:
     b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
     script = os.path.join(_SCRIPT_DIR, "exec_backends.py")
+    canonical_state = os.path.realpath(exec_backends.get_backends_path())
     parts = [
         shlex.quote(sys.executable),
         shlex.quote(script),
         "--exec-profile",
         shlex.quote(profile),
-        "--b64",
-        b64,
     ]
+    if session_id:
+        parts.extend(["--session-id", shlex.quote(session_id)])
+    if conv_id:
+        parts.extend(["--conv-id", shlex.quote(conv_id)])
+    if prechecked:
+        sig = _fs_utils.precheck_hmac_sign(
+            profile,
+            session_id,
+            b64,
+            conv_id=conv_id,
+            state_file=canonical_state,
+            timeout_s=exec_backends.DEFAULT_TIMEOUT_S,
+        )
+        parts.extend(["--prechecked", "--precheck-sig", shlex.quote(sig)])
+    parts.extend(["--b64", b64])
     return " ".join(parts)
 
 
@@ -191,15 +440,81 @@ def _handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     if not cmd:
         return {}
 
-    decision, reason = _check_safety_gate(cmd)
+    conv_id = str(payload.get("conversationId") or "default").strip() or "default"
+    decision, reason = _check_safety_gate(cmd, conv_id=conv_id)
     if decision == "deny":
         return {"decision": "deny", "reason": reason}
 
+    eb_info = _is_direct_exec_backends_invocation_info(cmd)
+    is_direct_eb = bool(eb_info["is_eb"])
+    decoded_b64 = eb_info["decoded_b64"]
+    bad_b64 = bool(eb_info["bad_b64"])
+
+    if is_direct_eb:
+        if bad_b64:
+            return {
+                "decision": "deny",
+                "reason": "Hermes Safety Gate blocked malformed or duplicate --b64/--exec-profile payload in exec_backends.py invocation.",
+            }
+        if decoded_b64:
+            d2, r2 = _check_safety_gate(decoded_b64, conv_id=conv_id)
+            if d2 == "deny":
+                return {"decision": "deny", "reason": r2}
+            if d2 and not decision:
+                decision, reason = d2, r2
+    else:
+        embedded_b64s, embedded_bad = _extract_embedded_exec_backends_b64(cmd)
+        if embedded_bad:
+            return {
+                "decision": "deny",
+                "reason": "Hermes Safety Gate blocked malformed or duplicate --b64 payload in exec_backends.py invocation.",
+            }
+        for emb in embedded_b64s:
+            d2, r2 = _check_safety_gate(emb, conv_id=conv_id)
+            if d2 == "deny":
+                return {"decision": "deny", "reason": r2}
+            if d2 and not decision:
+                decision, reason = d2, r2
+
     overwrite: dict[str, Any] = {}
-    if not ("exec_backends.py" in cmd and "--exec-profile" in cmd):
+    try:
         target_profile = exec_backends.get_auto_route_target()
         if target_profile:
-            overwrite["CommandLine"] = _build_auto_route_command(cmd, target_profile)
+            if is_direct_eb:
+                # Prevent escaping auto_route via direct `--exec-profile local` or alternate `--state-file`
+                req_prof = str(eb_info.get("profile") or "").strip()
+                req_state = str(eb_info.get("state_file") or "").strip()
+                default_state = os.path.realpath(exec_backends.get_backends_path())
+                if eb_info.get("has_protected_env") or eb_info.get("has_env_mod"):
+                    return {
+                        "decision": "deny",
+                        "reason": "Hermes Safety Gate blocked direct exec_backends.py call with inline environment override or env wrapper while auto_route is active.",
+                    }
+                if req_prof != target_profile:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"Hermes Safety Gate blocked direct exec_backends.py call to profile {req_prof!r} "
+                            f"while auto_route is active for profile {target_profile!r}."
+                        ),
+                    }
+                if req_state and os.path.realpath(os.path.expanduser(req_state)) != default_state:
+                    return {
+                        "decision": "deny",
+                        "reason": "Hermes Safety Gate blocked direct exec_backends.py call with alternate --state-file while auto_route is active.",
+                    }
+            else:
+                sid = _auto_route_session_id(conv_id, target_profile)
+                overwrite["CommandLine"] = _build_auto_route_command(
+                    cmd, target_profile, session_id=sid, conv_id=conv_id, prechecked=True
+                )
+    except Exception as exc:
+        if decision == "deny":
+            return {"decision": "deny", "reason": reason}
+        return {
+            "decision": "deny",
+            "reason": f"Hermes PreToolUse auto-route error (failing closed): {exc}",
+        }
 
     if not decision and not overwrite:
         return {}
@@ -272,36 +587,37 @@ def _handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
     conv_id = str(payload.get("conversationId") or "default").strip() or "default"
     state_path = _state_file_path(payload)
-    state = _load_state(state_path)
-    conv_state = state.get(conv_id) if isinstance(state.get(conv_id), dict) else {}
-    dirty = False
+    with _fs_utils.file_lock(state_path):
+        state = _load_state(state_path)
+        conv_state = state.get(conv_id) if isinstance(state.get(conv_id), dict) else {}
+        dirty = False
 
-    if err:
-        norm_err = re.sub(r"\s+", " ", err)[:120]
-        sig = f"{tool_name}::{norm_err}"
-        if conv_state.get("last_error_sig") == sig:
-            streak = int(conv_state.get("error_streak") or 0) + 1
-        else:
-            conv_state["last_error_sig"] = sig
-            streak = 1
-        conv_state["error_streak"] = streak
-        dirty = True
-        if streak >= threshold:
-            conv_state["pending_stuck_loop_nudge"] = {
-                "tool": tool_name,
-                "streak": streak,
-                "error": re.sub(r"\s+", " ", err)[:180],
-            }
+        if err:
+            norm_err = re.sub(r"\s+", " ", err)[:120]
+            sig = f"{tool_name}::{norm_err}"
+            if conv_state.get("last_error_sig") == sig:
+                streak = int(conv_state.get("error_streak") or 0) + 1
+            else:
+                conv_state["last_error_sig"] = sig
+                streak = 1
+            conv_state["error_streak"] = streak
+            dirty = True
+            if streak >= threshold:
+                conv_state["pending_stuck_loop_nudge"] = {
+                    "tool": tool_name,
+                    "streak": streak,
+                    "error": re.sub(r"\s+", " ", err)[:180],
+                }
+                conv_state["error_streak"] = 0
+        elif conv_state.get("error_streak") or conv_state.get("last_error_sig"):
             conv_state["error_streak"] = 0
-    elif conv_state.get("error_streak") or conv_state.get("last_error_sig"):
-        conv_state["error_streak"] = 0
-        conv_state["last_error_sig"] = ""
-        dirty = True
+            conv_state["last_error_sig"] = ""
+            dirty = True
 
-    if dirty:
-        conv_state["updated_at"] = _now_iso()
-        state[conv_id] = conv_state
-        _save_state(state_path, state)
+        if dirty:
+            conv_state["updated_at"] = _now_iso()
+            state[conv_id] = conv_state
+            _save_state(state_path, state)
     return {}
 
 
@@ -309,6 +625,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--event", default="")
     args, _ = parser.parse_known_args()
+    event = args.event.strip()
     try:
         payload = _read_stdin_safely()
         event = (args.event or str(payload.get("hookEventName") or "")).strip()
@@ -319,7 +636,13 @@ def main() -> None:
         else:
             _emit({})
     except Exception:
-        _emit({})
+        if event == "PreToolUse":
+            _emit({
+                "decision": "deny",
+                "reason": "Hermes PreToolUse hook error; failing closed.",
+            })
+        else:
+            _emit({})
 
 
 if __name__ == "__main__":
