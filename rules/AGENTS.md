@@ -31,13 +31,14 @@ You have the **Hermes Kit** plugin enabled (Hermes-style two-tier memory: bounde
 - Use **`cron_manage`** (`list`, `add`, `update`, `pause`, `resume`, `remove`, `run_now`) to manage dynamic recurring jobs executed by the one-time approved `hermes-cron-daemon` sidecar.
 
 ## 5. Multi-Backend Execution (`exec_backend`)
-- When the user wants isolated builds, remote execution, or cloud/HPC sandboxes, use **`exec_backend`** (`status`, `list_profiles`, `configure`, `remove_profile`, `set_default`, `set_auto_route`, `start`, `run`, `upload`, `download`, `stop`, `list_sessions`) and the **`hermes-backends`** skill.
+- When the user wants isolated builds, remote execution, or cloud/HPC sandboxes, use **`exec_backend`** (`status`, `list_profiles`, `configure`, `remove_profile`, `set_default`, `set_auto_route`, `start`, `run`, `upload`, `download`, `stop`, `list_sessions`, `start_bg`, `poll_bg`, `kill_bg`, `list_bg`, `cleanup_idle`) and the **`hermes-backends`** skill.
 - Supports all 6 Hermes backends: `local`, hardened `docker`, `ssh` (ControlMaster), `modal` (serverless GPU/CPU), `daytona` (REST/Toolbox API or SDK), and `singularity` (Apptainer/Singularity HPC).
-- `set_auto_route` transparently routes `run_command` through the active non-local backend via `PreToolUse` `overwrite`.
+- Persistent sessions preserve `cwd` across `run` calls, support background jobs (`start_bg`/`poll_bg`/`kill_bg`/`list_bg`), and auto-reap idle sessions via `cleanup_idle` (`HERMES_EXEC_SESSION_TTL_S`, default `1800s`).
+- `set_auto_route` transparently routes `run_command` through the active non-local backend via `PreToolUse` `overwrite` with a deterministic per-conversation `--session-id` (and reactive dead-container recovery).
 - Never store raw API keys or private key contents inside profile configs (use `api_key_env` and `identity_file` paths only).
 
 ## 6. External Agent Loop Controls (`hooks.json`)
 - `PreInvocation` / `PostInvocation` support real `/stop` termination and **mid-loop steering** (`scripts/loop_control.py`).
-- `PreToolUse` (`run_command`) runs the **Smart Safety Gate** (`deny` catastrophic wipes/fork bombs/mkfs/dd; `force_ask` pipe-to-shell, force push, chmod 777, sensitive exfil) and transparent backend auto-routing.
+- `PreToolUse` (`run_command`) and `exec_backend` (`run`/`start_bg`) share the unified **Smart Safety Gate** (`scripts/safety_gate.py`). Headless Telegram/cron runs (`loop_control.mark_headless`) automatically turn `force_ask` into `deny` (override via `HERMES_HEADLESS_SAFETY_POLICY=deny|ask|allow`).
 - `PostToolUse` auto-tracks `SKILL.md` freshness on `read_file` and detects stuck error loops (3 identical consecutive failures trigger `<hermes_loop_breaker>`).
-- Emergency `Stop` flushes digests to the background review queue on `MAX_TOKEN_BUDGET_EXCEEDED` / `MAX_INVOCATIONS`.
+- Emergency `Stop` flushes digests (including `Tool Errors & Failures` when present) to the background review queue on `MAX_TOKEN_BUDGET_EXCEEDED` / `MAX_INVOCATIONS`.

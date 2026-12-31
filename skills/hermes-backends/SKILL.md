@@ -67,17 +67,19 @@ description: >-
 - **Daytona**: export `DAYTONA_API_KEY` in env, then `config: { "api_key_env": "DAYTONA_API_KEY", "mode": "auto", "auto_stop_interval": 15 }`
 - **Singularity**: `config: { "image": "/opt/images/train.sif", "gpu": true, "containall": true, "cleanenv": true }`
 
-### 5. Lifecycle
+### 5. Lifecycle, Stateful `cwd`, & Background Processes
 1. `exec_backend(action="start", profile="docker-py", session_id="build-1")`
 2. `exec_backend(action="upload", session_id="build-1", local_path="./script.py", remote_path="/workspace/script.py")`
-3. `exec_backend(action="run", session_id="build-1", command="python3 script.py")`
-4. `exec_backend(action="download", session_id="build-1", remote_path="/workspace/out.json", local_path="./out.json")`
-5. `exec_backend(action="stop", session_id="build-1")` (or `all_sessions: true`)
+3. `exec_backend(action="run", session_id="build-1", command="cd /workspace && python3 script.py")` — `cwd` is persisted across subsequent `run` calls on the same `session_id`.
+4. Background jobs: `start_bg` → `list_bg` / `poll_bg(job_id=..., tail_lines=80)` → `kill_bg(job_id=..., force=false)`.
+5. `exec_backend(action="download", session_id="build-1", remote_path="/workspace/out.json", local_path="./out.json")`
+6. `exec_backend(action="stop", session_id="build-1")` (or `all_sessions: true`, or `cleanup_idle(idle_ttl_s=1800)`).
 
 ## Security Rules
 
 - Never store raw API keys, tokens, or PEM private keys in `config` — the store blocks secrets automatically. Use `api_key_env` (env var name) or `identity_file` (path).
+- `run` and `start_bg` enforce the unified Smart Safety Gate (`scripts/safety_gate.py`). `deny` rules always block; `force_ask` rules require `allow_unsafe: true` (or `HERMES_EXEC_ALLOW_UNSAFE=1`).
 - Uploading files from `.ssh`, `.aws`, `.gnupg`, `.kube`, `.env*`, `config.json`, or `*.pem`/`*.key` is blocked by default.
 - Outputs are automatically secret-redacted and truncated to 32,768 chars.
 - Users can also inspect/switch the default profile from Telegram via `/backend [status|list|use <profile>|autoroute on|off]`.
-- To route every `run_command` transparently through a non-local backend (Hermes-style `terminal.backend`), call `exec_backend(action="set_auto_route", profile="<name>", enabled=true)` (or set `HERMES_AUTO_ROUTE_BACKEND=1`). `PreToolUse` rewrites `CommandLine` via `exec_backends.py --exec-profile`.
+- To route every `run_command` transparently through a non-local backend (Hermes-style `terminal.backend`), call `exec_backend(action="set_auto_route", profile="<name>", enabled=true)` (or set `HERMES_AUTO_ROUTE_BACKEND=1`). `PreToolUse` rewrites `CommandLine` via `exec_backends.py --exec-profile <profile> --session-id ar-<profile>-<hash> --prechecked --b64 ...` so each conversation reuses one persistent sandbox.
