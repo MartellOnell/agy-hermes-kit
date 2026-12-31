@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import Any
+from typing import Any, Optional
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
@@ -18,7 +18,8 @@ import memory_store  # noqa: E402
 import skill_store  # noqa: E402
 
 SERVER_NAME = "agy-hermes-kit-memory"
-SERVER_VERSION = "2.5.0"
+SERVER_VERSION = "1.5.0"
+MAX_MCP_LINE_BYTES = 2 * 1024 * 1024
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -143,8 +144,9 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "fact",
                 },
                 "tags": {
-                    "type": "string",
-                    "description": "Optional comma-separated tags for filtering and search.",
+                    "type": ["string", "array"],
+                    "items": {"type": "string"},
+                    "description": "Optional comma-separated tags (or array of tag strings) for filtering and search.",
                     "default": "",
                 },
                 "project": {
@@ -182,8 +184,9 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Replacement category.",
                 },
                 "tags": {
-                    "type": "string",
-                    "description": "Replacement comma-separated tags.",
+                    "type": ["string", "array"],
+                    "items": {"type": "string"},
+                    "description": "Replacement comma-separated tags (or array of tag strings).",
                 },
                 "project": {
                     "type": "string",
@@ -459,9 +462,10 @@ TOOLS: list[dict[str, Any]] = [
             "Hermes-style 6 execution backends manager & runner: local, docker (hardened), "
             "ssh (ControlMaster multiplexing), modal (serverless GPU/CPU SDK), daytona "
             "(cloud sandbox REST/Toolbox API or SDK), and singularity (Apptainer/Singularity HPC). "
-            "Supports status, list_profiles, configure, remove_profile, set_default, start, run, "
-            "upload, download, stop, and list_sessions. Never stores raw API keys in config — "
-            "use api_key_env or identity_file paths."
+            "Supports status, list_profiles, configure, remove_profile, set_default, set_auto_route, "
+            "start, run (stateful cwd per session + Safety Gate), upload, download, stop, list_sessions, "
+            "background processes (start_bg, poll_bg, kill_bg, list_bg), and idle cleanup (cleanup_idle). "
+            "Never stores raw API keys in config — use api_key_env or identity_file paths."
         ),
         "inputSchema": {
             "type": "object",
@@ -481,6 +485,11 @@ TOOLS: list[dict[str, Any]] = [
                         "download",
                         "stop",
                         "list_sessions",
+                        "start_bg",
+                        "poll_bg",
+                        "kill_bg",
+                        "list_bg",
+                        "cleanup_idle",
                     ],
                     "description": "Execution backend action to perform.",
                 },
@@ -546,6 +555,27 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Enable/disable transparent run_command auto-routing for action='set_auto_route'.",
                 },
+                "job_id": {
+                    "type": "string",
+                    "description": "Background job ID for action='poll_bg' or action='kill_bg'.",
+                },
+                "tail_lines": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000,
+                    "default": 80,
+                    "description": "Trailing log lines to return for action='poll_bg'.",
+                },
+                "force": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Send SIGKILL instead of SIGTERM for action='kill_bg'.",
+                },
+                "idle_ttl_s": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Idle TTL in seconds for action='cleanup_idle' (0 disables).",
+                },
             },
             "required": ["action"],
         },
@@ -553,156 +583,268 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+_TOOL_NAMES = {t["name"] for t in TOOLS}
+
+
+def _as_bool(args: dict[str, Any], key: str, default: bool) -> bool:
+    val = args.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    raise ValueError(f"Parameter {key!r} must be a boolean, got {type(val).__name__}.")
+
+
+def _as_int(
+    args: dict[str, Any],
+    key: str,
+    default: int | None = None,
+    *,
+    required: bool = False,
+    reject_null: bool = False,
+) -> int | None:
+    if key in args and args.get(key) is None and reject_null:
+        raise ValueError(f"Parameter {key!r} must be an integer, got null.")
+    val = args.get(key)
+    if val is None:
+        if required:
+            raise ValueError(f"{key} is required")
+        return default
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Parameter {key!r} must be an integer, got {type(val).__name__}.")
+    return val
+
+
+def _as_str(args: dict[str, Any], key: str, default: str = "", *, required: bool = False) -> str:
+    if key not in args or args.get(key) is None:
+        if required:
+            raise ValueError(f"{key} is required and must be a string.")
+        if key in args and args.get(key) is None:
+            raise ValueError(f"Parameter {key!r} must be a string, got null.")
+        return default
+    val = args.get(key)
+    if not isinstance(val, str):
+        raise ValueError(f"Parameter {key!r} must be a string, got {type(val).__name__}.")
+    return val
+
+
 def _send(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    try:
+        try:
+            rendered = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        except UnicodeEncodeError:
+            rendered = json.dumps(payload, ensure_ascii=True, allow_nan=False)
+        sys.stdout.write(rendered + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        sys.exit(0)
+    except UnicodeEncodeError:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True, allow_nan=False) + "\n")
+        sys.stdout.flush()
 
 
 def _log(msg: str) -> None:
-    sys.stderr.write(f"[{SERVER_NAME}] {msg}\n")
+    sys.stderr.write(f"[{SERVER_NAME}] {memory_store.redact_secrets(str(msg))}\n")
     sys.stderr.flush()
 
 
-def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
+def _dispatch_tool(name: str, args: dict[str, Any], meta: Optional[dict[str, Any]] = None) -> Any:
+    env_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    meta_cids: list[str] = []
+    if isinstance(meta, dict):
+        for mkey in ("conversationId", "conversation_id"):
+            raw_cid = meta.get(mkey)
+            if isinstance(raw_cid, str) and raw_cid.strip():
+                meta_cids.append(raw_cid.strip())
+    if len(set(meta_cids)) > 1:
+        raise ValueError("Conflicting conversationId/conversation_id in request metadata.")
+    meta_cid = meta_cids[0] if meta_cids else ""
+    if env_cid and meta_cid and meta_cid != env_cid:
+        raise ValueError("Mismatched conversationId between environment and request metadata.")
+    # Never trust client-supplied params._meta as authoritative conv_id when env is unset;
+    # keeping conv_id="" preserves fail-closed headless enforcement (from_mcp=True).
+    conv_id = env_cid
     if name == "memory":
         return memory_store.mutate_curated_memory(
-            action=args.get("action", ""),
-            target=args.get("target", ""),
-            content=args.get("content", ""),
-            old_text=args.get("old_text", ""),
+            action=_as_str(args, "action", ""),
+            target=_as_str(args, "target", ""),
+            content=_as_str(args, "content", ""),
+            old_text=_as_str(args, "old_text", ""),
         )
     if name == "memory_read":
-        return memory_store.read_curated_memory(target=args.get("target", "all"))
+        return memory_store.read_curated_memory(target=_as_str(args, "target", "all"))
     if name == "session_search":
         return memory_store.session_search(
-            query=args.get("query", ""),
-            role_filter=args.get("role_filter"),
-            limit=args.get("limit", 5),
-            context_window=args.get("context_window", 2),
-            after=args.get("after"),
-            before=args.get("before"),
-            conversation_id=args.get("conversation_id"),
-            include_tools=bool(args.get("include_tools", True)),
+            query=_as_str(args, "query", ""),
+            role_filter=None if args.get("role_filter") is None else _as_str(args, "role_filter", ""),
+            limit=_as_int(args, "limit", 5),
+            context_window=_as_int(args, "context_window", 2),
+            after=None if args.get("after") is None else _as_str(args, "after", ""),
+            before=None if args.get("before") is None else _as_str(args, "before", ""),
+            conversation_id=None if args.get("conversation_id") is None else _as_str(args, "conversation_id", ""),
+            include_tools=_as_bool(args, "include_tools", True),
         )
     if name == "memory_save":
+        if "tags" in args and args.get("tags") is None:
+            raise ValueError("Parameter 'tags' must be a string or array, got null.")
+        raw_tags = args.get("tags", "")
+        if not isinstance(raw_tags, (str, list)):
+            raise ValueError(f"Parameter 'tags' must be a string or array, got {type(raw_tags).__name__}.")
+        if isinstance(raw_tags, list) and not all(isinstance(t, str) for t in raw_tags):
+            raise ValueError("Parameter 'tags' array must contain only strings.")
         return memory_store.save_memory(
-            content=args.get("content", ""),
-            category=args.get("category", "fact"),
-            tags=args.get("tags", ""),
-            project=args.get("project", ""),
-            importance=args.get("importance", 3),
+            content=_as_str(args, "content", ""),
+            category=_as_str(args, "category", "fact"),
+            tags=raw_tags,
+            project=_as_str(args, "project", ""),
+            importance=_as_int(args, "importance", 3, reject_null=True),
         )
     if name == "memory_update":
-        mem_id = args.get("memory_id")
-        if mem_id is None:
-            raise ValueError("memory_id is required")
+        mem_id = _as_int(args, "memory_id", required=True)
+        raw_tags = args.get("tags")
+        if raw_tags is not None and not isinstance(raw_tags, (str, list)):
+            raise ValueError(f"Parameter 'tags' must be a string or array, got {type(raw_tags).__name__}.")
+        if isinstance(raw_tags, list) and not all(isinstance(t, str) for t in raw_tags):
+            raise ValueError("Parameter 'tags' array must contain only strings.")
         return memory_store.update_memory(
-            memory_id=int(mem_id),
-            content=args.get("content"),
-            category=args.get("category"),
-            tags=args.get("tags"),
-            project=args.get("project"),
-            importance=args.get("importance"),
+            memory_id=mem_id,
+            content=None if args.get("content") is None else _as_str(args, "content", ""),
+            category=None if args.get("category") is None else _as_str(args, "category", ""),
+            tags=raw_tags,
+            project=None if args.get("project") is None else _as_str(args, "project", ""),
+            importance=_as_int(args, "importance", None),
         )
     if name == "memory_search":
         return memory_store.search_memories(
-            query=args.get("query", ""),
-            category=args.get("category"),
-            project=args.get("project"),
-            limit=args.get("limit", 10),
+            query=_as_str(args, "query", ""),
+            category=None if args.get("category") is None else _as_str(args, "category", ""),
+            project=None if args.get("project") is None else _as_str(args, "project", ""),
+            limit=_as_int(args, "limit", 10),
         )
     if name == "memory_list_recent":
         return memory_store.list_recent_memories(
-            limit=args.get("limit", 15),
-            category=args.get("category"),
-            project=args.get("project"),
-            min_importance=args.get("min_importance", 1),
+            limit=_as_int(args, "limit", 15),
+            category=None if args.get("category") is None else _as_str(args, "category", ""),
+            project=None if args.get("project") is None else _as_str(args, "project", ""),
+            min_importance=_as_int(args, "min_importance", 1),
         )
     if name == "memory_delete":
-        mem_id = args.get("memory_id")
-        if mem_id is None:
-            raise ValueError("memory_id is required")
-        deleted = memory_store.delete_memory(int(mem_id))
-        return {"memory_id": int(mem_id), "deleted": deleted}
+        mem_id = _as_int(args, "memory_id", required=True)
+        deleted = memory_store.delete_memory(mem_id)
+        return {"memory_id": mem_id, "deleted": deleted}
     if name == "memory_get_profile":
         return memory_store.get_profile()
     if name == "memory_set_profile":
         return memory_store.set_profile(
-            key=args.get("key", ""),
-            value=args.get("value", ""),
+            key=_as_str(args, "key", "", required=True),
+            value=_as_str(args, "value", "", required=True),
         )
     if name == "memory_search_transcripts":
         return memory_store.search_transcripts(
-            query=args.get("query", ""),
-            limit=args.get("limit", 10),
+            query=_as_str(args, "query", ""),
+            limit=_as_int(args, "limit", 10),
         )
     if name == "skill_manage":
         return skill_store.manage_skill(
-            action=args.get("action", ""),
-            name=args.get("name", ""),
-            scope=args.get("scope", "global"),
-            workspace_path=args.get("workspace_path"),
-            description=args.get("description", ""),
-            body=args.get("body", ""),
-            content=args.get("content", ""),
-            old_text=args.get("old_text", ""),
-            new_text=args.get("new_text", ""),
-            append_text=args.get("append_text", ""),
-            file_path=args.get("file_path", ""),
-            file_content=args.get("file_content", ""),
-            overwrite=bool(args.get("overwrite", False)),
-            include_archived=bool(args.get("include_archived", False)),
-            stale_days=args.get("stale_days", 14),
-            archive_days=args.get("archive_days", 30),
-            dry_run=bool(args.get("dry_run", True)),
+            action=_as_str(args, "action", ""),
+            name=_as_str(args, "name", ""),
+            scope=_as_str(args, "scope", "global"),
+            workspace_path=None if args.get("workspace_path") is None else _as_str(args, "workspace_path", ""),
+            description=_as_str(args, "description", ""),
+            body=_as_str(args, "body", ""),
+            content=_as_str(args, "content", ""),
+            old_text=_as_str(args, "old_text", ""),
+            new_text=_as_str(args, "new_text", ""),
+            append_text=_as_str(args, "append_text", ""),
+            file_path=_as_str(args, "file_path", ""),
+            file_content=_as_str(args, "file_content", ""),
+            overwrite=_as_bool(args, "overwrite", False),
+            include_archived=_as_bool(args, "include_archived", False),
+            stale_days=_as_int(args, "stale_days", 14),
+            archive_days=_as_int(args, "archive_days", 30),
+            dry_run=_as_bool(args, "dry_run", True),
+            conv_id=conv_id,
+            from_mcp=True,
         )
     if name == "cron_manage":
         return cron_store.manage_cron(
-            action=args.get("action", ""),
-            id=args.get("id", ""),
-            name=args.get("name", ""),
-            cron=args.get("cron", ""),
-            prompt=args.get("prompt", ""),
-            model=args.get("model"),
+            action=_as_str(args, "action", ""),
+            id=_as_str(args, "id", ""),
+            name=_as_str(args, "name", ""),
+            cron=None if args.get("cron") is None else _as_str(args, "cron", ""),
+            prompt=_as_str(args, "prompt", ""),
+            model=None if args.get("model") is None else _as_str(args, "model", ""),
             notify_telegram_chat_id=args.get("notify_telegram_chat_id"),
-            enabled=args.get("enabled"),
-            run_at=args.get("run_at"),
-            one_shot=args.get("one_shot"),
-            delete_after_run=args.get("delete_after_run"),
-            catch_up=args.get("catch_up"),
-            catch_up_window_m=args.get("catch_up_window_m"),
+            enabled=None if args.get("enabled") is None else _as_bool(args, "enabled", True),
+            run_at=None if args.get("run_at") is None else _as_str(args, "run_at", ""),
+            one_shot=None if args.get("one_shot") is None else _as_bool(args, "one_shot", False),
+            delete_after_run=None if args.get("delete_after_run") is None else _as_bool(args, "delete_after_run", False),
+            catch_up=None if args.get("catch_up") is None else _as_bool(args, "catch_up", False),
+            catch_up_window_m=_as_int(args, "catch_up_window_m", None),
         )
     if name == "exec_backend":
+        # Never expose allow_unsafe to LLM/MCP callers.
         return exec_backends.manage_exec_backend(
-            action=args.get("action", ""),
-            profile=args.get("profile", ""),
-            backend=args.get("backend", ""),
+            action=_as_str(args, "action", ""),
+            profile=_as_str(args, "profile", ""),
+            backend=_as_str(args, "backend", ""),
             config=args.get("config"),
-            command=args.get("command", ""),
-            session_id=args.get("session_id", ""),
-            workdir=args.get("workdir", ""),
+            command=_as_str(args, "command", ""),
+            session_id=_as_str(args, "session_id", ""),
+            workdir=_as_str(args, "workdir", ""),
             env=args.get("env"),
-            timeout_s=args.get("timeout_s", 120),
-            persistent=args.get("persistent"),
-            local_path=args.get("local_path", ""),
-            remote_path=args.get("remote_path", ""),
-            set_default=bool(args.get("set_default", False)),
-            all_sessions=bool(args.get("all_sessions", False)),
-            enabled=args.get("enabled"),
+            timeout_s=_as_int(args, "timeout_s", 120),
+            persistent=None if args.get("persistent") is None else _as_bool(args, "persistent", True),
+            local_path=_as_str(args, "local_path", ""),
+            remote_path=_as_str(args, "remote_path", ""),
+            set_default=_as_bool(args, "set_default", False),
+            all_sessions=_as_bool(args, "all_sessions", False),
+            enabled=None if args.get("enabled") is None else _as_bool(args, "enabled", True),
+            job_id=_as_str(args, "job_id", ""),
+            tail_lines=_as_int(args, "tail_lines", 80),
+            force=_as_bool(args, "force", False),
+            allow_unsafe=False,
+            idle_ttl_s=_as_int(args, "idle_ttl_s", None),
+            conv_id=conv_id,
         )
-    raise KeyError(f"Unknown tool: {name}")
+    raise ValueError(f"Unknown tool: {name}")
 
 
 def _handle_request(req: dict[str, Any]) -> None:
+    if "id" not in req:
+        return
+    req_id = _sanitize_req_id(req.get("id"))
     method = req.get("method")
-    req_id = req.get("id")
-    params = req.get("params") or {}
-
-    if req_id is None:
+    if not isinstance(method, str) or not method:
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid Request: missing method"},
+            }
+        )
+        return
+    raw_params = req.get("params")
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+            }
+        )
         return
 
     if method == "initialize":
-        proto = params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION
+        proto = params.get("protocolVersion")
+        if not isinstance(proto, str) or not proto.strip() or len(proto) > 32 or not all(
+            ch.isalnum() or ch in "-._" for ch in proto
+        ):
+            proto = DEFAULT_PROTOCOL_VERSION
         _send(
             {
                 "jsonrpc": "2.0",
@@ -726,7 +868,17 @@ def _handle_request(req: dict[str, Any]) -> None:
 
     if method == "tools/call":
         tool_name = params.get("name", "")
-        arguments = params.get("arguments") or {}
+        if not isinstance(tool_name, str) or tool_name not in _TOOL_NAMES:
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Unknown tool: {tool_name}"},
+                }
+            )
+            return
+        raw_args = params.get("arguments")
+        arguments = {} if raw_args is None else raw_args
         if not isinstance(arguments, dict):
             _send(
                 {
@@ -740,7 +892,8 @@ def _handle_request(req: dict[str, Any]) -> None:
             )
             return
         try:
-            result = _dispatch_tool(tool_name, arguments)
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else None
+            result = _dispatch_tool(tool_name, arguments, meta=meta)
             _send(
                 {
                     "jsonrpc": "2.0",
@@ -749,28 +902,21 @@ def _handle_request(req: dict[str, Any]) -> None:
                         "content": [
                             {
                                 "type": "text",
-                                "text": json.dumps(result, ensure_ascii=False, indent=2),
+                                "text": json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False),
                             }
                         ],
                         "isError": False,
                     },
                 }
             )
-        except KeyError as exc:
-            _send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": str(exc)},
-                }
-            )
         except Exception as exc:
+            safe_msg = memory_store.redact_secrets(str(exc))
             _send(
                 {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": f"Error: {exc}"}],
+                        "content": [{"type": "text", "text": f"Error: {safe_msg}"}],
                         "isError": True,
                     },
                 }
@@ -786,14 +932,63 @@ def _handle_request(req: dict[str, Any]) -> None:
     )
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _sanitize_req_id(val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        try:
+            val.encode("utf-8")
+            return val
+        except UnicodeEncodeError:
+            return val.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        import math
+        return val if math.isfinite(val) else None
+    return None
+
+
 def main() -> None:
-    for line in sys.stdin:
+    while True:
+        raw_bytes = sys.stdin.buffer.readline(MAX_MCP_LINE_BYTES + 1)
+        if not raw_bytes:
+            break
+        if len(raw_bytes) > MAX_MCP_LINE_BYTES:
+            while raw_bytes and not raw_bytes.endswith(b"\n"):
+                raw_bytes = sys.stdin.buffer.readline(MAX_MCP_LINE_BYTES + 1)
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Request line exceeds max size limit"},
+                }
+            )
+            continue
+        try:
+            line = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            _log(f"Invalid UTF-8 input: {exc}")
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: invalid UTF-8 ({exc})"},
+                }
+            )
+            continue
         raw = line.strip()
         if not raw:
             continue
         try:
-            req = json.loads(raw)
-        except json.JSONDecodeError as exc:
+            req = json.loads(raw, parse_constant=_reject_non_finite)
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
             _log(f"Invalid JSON input: {exc}")
             _send(
                 {
@@ -803,8 +998,27 @@ def main() -> None:
                 }
             )
             continue
-        if isinstance(req, dict):
+        if not isinstance(req, dict):
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+                }
+            )
+            continue
+        try:
             _handle_request(req)
+        except Exception as exc:
+            _log(f"Unhandled request error: {exc}")
+            if "id" in req:
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": _sanitize_req_id(req.get("id")),
+                        "error": {"code": -32603, "message": f"Internal error: {memory_store.redact_secrets(str(exc))}"},
+                    }
+                )
 
 
 if __name__ == "__main__":

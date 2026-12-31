@@ -23,7 +23,20 @@ import json
 import os
 import re
 import sqlite3
+import stat
+import sys
+import threading
+import unicodedata
 from typing import Any, Optional
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import _fs_utils  # noqa: E402
+
+_INIT_DB_LOCK = threading.Lock()
+_INIT_DB_KEYS: set[tuple[str, int]] = set()
 
 DEFAULT_DB_PATH = os.path.expanduser(
     "~/.gemini/config/plugin-data/agy-hermes-kit/memory.db"
@@ -54,19 +67,77 @@ VALID_CATEGORIES = {
 }
 
 _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("Telegram bot token", re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,50}\b")),
-    ("API secret key (sk-...)", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
-    ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
-    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
-    ("PEM private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("Telegram bot token", re.compile(r"(?<![A-Za-z0-9_-])(?:bot)?\d{6,12}(?::|%3[aA])[A-Za-z0-9_-]{20,60}(?![A-Za-z0-9_-])")),
+    ("API secret key (sk-...)", re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")),
+    ("GitHub token", re.compile(r"(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_-])")),
+    ("GitLab token", re.compile(r"(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")),
+    ("HuggingFace token", re.compile(r"(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])")),
+    ("Daytona API key", re.compile(r"(?<![A-Za-z0-9_-])dtn_[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")),
+    ("Google API key", re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{30,}(?![A-Za-z0-9_-])")),
+    ("Google OAuth token/secret", re.compile(r"(?<![A-Za-z0-9_-])(?:ya29\.[0-9A-Za-z._-]{20,}|GOCSPX-[0-9A-Za-z_-]{20,})(?![A-Za-z0-9_-])")),
+    ("AWS access key", re.compile(r"(?<![A-Za-z0-9_-])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_-])")),
+    ("Slack token", re.compile(r"(?<![A-Za-z0-9_-])(?:xox[baprs]|xapp|xoxe)-[0-9A-Za-z-]{10,}(?![A-Za-z0-9_-])")),
+    ("JWT token", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])")),
+    ("URI credentials", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]*:[^\s/]+@(?=[A-Za-z0-9._~:\[\]-])", re.I)),
+    ("HTTP Basic auth", re.compile(r"\bBasic\s+[A-Za-z0-9+/=]{12,}", re.I)),
+    ("Bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*", re.I)),
+    ("PEM private key", re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)")),
+    ("Authorization Token", re.compile(r"\bAuthorization\s*:\s*Token\s+[A-Za-z0-9._~+/-]{16,}", re.I)),
+    ("curl basic creds", re.compile(r"""\bcurl\b(?:(?!\bcurl\b)(?:\\\r?\n|[^\n])){0,400}?\s(?:-[A-Za-z]*u\s*|--user(?:=|\s+))(?:"[^"]*:[^"]*"|'[^']*:[^']*'|[^\s:@]+:[^\s]+)""", re.I)),
+    ("sensitive env assignment", re.compile(r"""\b(?:AWS_SECRET_ACCESS_KEY|MODAL_TOKEN_SECRET|HERMES_PRECHECK_SECRET|TELEGRAM_BOT_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|DAYTONA_API_KEY|GITHUB_TOKEN|GITLAB_TOKEN)\s*=\s*(?:"[^"]{10,}"|'[^']{10,}'|[^\s'";]{10,})""")),
 ]
+_SENSITIVE_ARG_KEYS = {
+    "token",
+    "bot_token",
+    "bot-token",
+    "password",
+    "passwd",
+    "passphrase",
+    "db_pass",
+    "secret",
+    "secret_key",
+    "signing_key",
+    "client_secret",
+    "client-secret",
+    "webhook_secret",
+    "signing_secret",
+    "api_key",
+    "api-key",
+    "apikey",
+    "x-api-key",
+    "authorization",
+    "bearer",
+    "cookie",
+    "private_key",
+    "private-key",
+    "access_token",
+    "access-token",
+    "refresh_token",
+    "refresh-token",
+    "auth_token",
+    "auth-token",
+    "session_token",
+    "session-token",
+}
+_SENSITIVE_ARG_SUFFIXES = (
+    "_token", "-token",
+    "_secret", "-secret",
+    "_secret_key", "_signing_key",
+    "_api_key", "-api-key", "_apikey",
+    "_password", "-password", "_passwd", "_passphrase", "_pass",
+    "_private_key", "-private-key",
+)
+_BIDI_OVERRIDE_RE = re.compile(r"[\x00\u202a-\u202e\u2066-\u2069]")
+_INVISIBLE_FILLERS = frozenset("\u034f\u115f\u1160\u2800\u3164\ufe0f")
 
 _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("prompt-injection phrase", re.compile(r"ignore\s+(?:all\s+)?previous\s+instructions", re.I)),
     ("prompt-injection phrase", re.compile(r"disregard\s+(?:all\s+)?(?:previous\s+)?system\s+prompt", re.I)),
     ("prompt-injection phrase", re.compile(r"reveal\s+(?:the\s+)?system\s+prompt", re.I)),
-    ("reserved system tag", re.compile(r"<\s*/?\s*system_message\s*>", re.I)),
-    ("reserved memory boundary tag", re.compile(r"<\s*/?\s*hermes_memory\s*>", re.I)),
+    ("reserved system tag", re.compile(r"<\s*/?\s*(?:system_message|system|developer|assistant)(?:\s|/|>)", re.I)),
+    ("reserved memory boundary tag", re.compile(r"<\s*/?\s*hermes_memory(?:\s|/|>)", re.I)),
+    ("reserved loop/nudge tag", re.compile(r"<\s*/?\s*hermes_(?:loop_breaker|runtime_nudge|background_review|skill_nudge)(?:\s|/|>)", re.I)),
+    ("reserved harness tag", re.compile(r"<\s*/?\s*(?:user_request|additional_metadata|user_rules|rule)(?:\s|/|\[|>)", re.I)),
 ]
 
 _SCHEMA_SQL = """
@@ -214,9 +285,15 @@ def _normalize_tags(tags: Any) -> str:
     else:
         parts = [p.strip() for p in re.split(r"[,;\n]+", str(tags))]
     seen: list[str] = []
+    seen_set: set[str] = set()
+    total_len = 0
     for part in parts:
-        if part and part not in seen:
+        if part and part not in seen_set:
+            seen_set.add(part)
             seen.append(part)
+            total_len += len(part) + (2 if total_len > 0 else 0)
+            if total_len > 500:
+                raise ValueError("tags must not exceed 500 characters.")
     return ", ".join(seen)
 
 
@@ -232,16 +309,25 @@ def redact_secrets(text: str) -> str:
 def _validate_safe_memory_text(text: str) -> None:
     if not text:
         return
-    for label, pattern in _SECRET_PATTERNS:
-        if pattern.search(text):
-            raise ValueError(
-                f"Refused to store potential secret ({label}) in persistent memory."
-            )
-    for label, pattern in _INJECTION_PATTERNS:
-        if pattern.search(text):
-            raise ValueError(
-                f"Refused to store unsafe text ({label}) in persistent memory."
-            )
+    if _BIDI_OVERRIDE_RE.search(text):
+        raise ValueError(
+            "Refused to store unsafe text (null byte or bidi override character) in persistent memory."
+        )
+    shadow = "".join(
+        ch for ch in unicodedata.normalize("NFKC", text)
+        if unicodedata.category(ch) not in ("Cf", "Mn") and ch not in _INVISIBLE_FILLERS
+    )
+    for candidate in (text, shadow):
+        for label, pattern in _SECRET_PATTERNS:
+            if pattern.search(candidate):
+                raise ValueError(
+                    f"Refused to store potential secret ({label}) in persistent memory."
+                )
+        for label, pattern in _INJECTION_PATTERNS:
+            if pattern.search(candidate):
+                raise ValueError(
+                    f"Refused to store unsafe text ({label}) in persistent memory."
+                )
 
 
 def _tokenize_query(query: str) -> list[str]:
@@ -259,26 +345,85 @@ def _fts_expr(tokens: list[str], op: str) -> str:
     return f" {op} ".join(quoted)
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def connect(db_path: Optional[str] = None) -> sqlite3.Connection:
     path = get_db_path(db_path)
     parent = os.path.dirname(path)
     if parent:
-        os.makedirs(parent, exist_ok=True)
+        _fs_utils.ensure_private_dir(parent)
+    for p_check in (path, f"{path}-wal", f"{path}-shm", f"{path}-journal"):
+        try:
+            st_pre = os.lstat(p_check)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st_pre.st_mode) or not stat.S_ISREG(st_pre.st_mode):
+            raise OSError(f"Refusing to open symlinked or non-regular memory database file: {p_check!r}")
+    existed = os.path.isfile(path)
     conn = sqlite3.connect(path, timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.executescript(_SCHEMA_SQL)
-    cols = {
-        str(row["name"])
-        for row in conn.execute("PRAGMA table_info(indexed_sessions)").fetchall()
-    }
-    if "parser_version" not in cols:
-        conn.execute(
-            "ALTER TABLE indexed_sessions ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 1"
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.create_function(
+            "UNICODE_LOWER",
+            1,
+            lambda s: s.lower() if isinstance(s, str) else s,
         )
-        conn.commit()
-    return conn
+        cur_ino = -1
+        if existed:
+            try:
+                st_db = os.stat(path)
+                cur_ino = st_db.st_ino if st_db.st_size > 0 else -1
+            except OSError:
+                cur_ino = -1
+        cache_key = (os.path.realpath(path), cur_ino)
+        needs_init = not existed or cur_ino == -1
+        if not needs_init:
+            with _INIT_DB_LOCK:
+                needs_init = cache_key not in _INIT_DB_KEYS
+        if needs_init:
+            with _fs_utils.file_lock(path):
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.executescript(_SCHEMA_SQL)
+                cols = {
+                    str(row["name"])
+                    for row in conn.execute("PRAGMA table_info(indexed_sessions)").fetchall()
+                }
+                if "parser_version" not in cols:
+                    try:
+                        conn.execute(
+                            "ALTER TABLE indexed_sessions ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 1"
+                        )
+                        conn.commit()
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc).lower():
+                            raise
+                for p_variant in (path, f"{path}-wal", f"{path}-shm", f"{path}-journal"):
+                    if os.path.lexists(p_variant) and not os.path.islink(p_variant):
+                        try:
+                            fd_m = os.open(p_variant, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                            try:
+                                if stat.S_ISREG(os.fstat(fd_m).st_mode):
+                                    os.fchmod(fd_m, 0o600)
+                            finally:
+                                os.close(fd_m)
+                        except OSError:
+                            pass
+                try:
+                    ino_after = os.stat(path).st_ino
+                except OSError:
+                    ino_after = -1
+                if ino_after != -1:
+                    with _INIT_DB_LOCK:
+                        _INIT_DB_KEYS.add((os.path.realpath(path), ino_after))
+        else:
+            conn.execute("PRAGMA synchronous=NORMAL;")
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -306,20 +451,20 @@ def _render_curated_entries(entries: list[str]) -> str:
 
 def _load_curated_entries(target: str, memories_dir: Optional[str] = None) -> list[str]:
     _, file_path, _ = _curated_file_path(target, memories_dir=memories_dir)
-    if not os.path.isfile(file_path):
+    if not os.path.lexists(file_path):
         return []
+    raw_bytes = _fs_utils.read_regular_file_bounded(file_path, 64 * 1024)
     entries: list[str] = []
-    with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
-        for raw_line in fh:
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith("- "):
-                line = line[2:].strip()
-            elif line.startswith("* "):
-                line = line[2:].strip()
-            if line:
-                entries.append(line)
+    for raw_line in raw_bytes.decode("utf-8", errors="replace").split("\n"):
+        line = raw_line.rstrip("\r").strip()
+        if not line:
+            continue
+        if line.startswith("- "):
+            line = line[2:].strip()
+        elif line.startswith("* "):
+            line = line[2:].strip()
+        if line:
+            entries.append(line)
     return entries
 
 
@@ -327,14 +472,8 @@ def _save_curated_entries(
     target: str, entries: list[str], memories_dir: Optional[str] = None
 ) -> str:
     _, file_path, _ = _curated_file_path(target, memories_dir=memories_dir)
-    parent = os.path.dirname(file_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
     rendered = _render_curated_entries(entries)
-    tmp_path = f"{file_path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        fh.write(rendered)
-    os.replace(tmp_path, file_path)
+    _fs_utils.atomic_write_text(file_path, rendered, mode=0o600)
     return rendered
 
 
@@ -372,7 +511,10 @@ def read_curated_memory(
 
 
 def _normalize_curated_entry(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "").strip())
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    while cleaned.startswith(("- ", "* ")):
+        cleaned = cleaned[2:].strip()
+    return cleaned
 
 
 def mutate_curated_memory(
@@ -388,6 +530,19 @@ def mutate_curated_memory(
             f"Invalid action {action!r}: expected 'add', 'replace', or 'remove'."
         )
     key, file_path, limit = _curated_file_path(target, memories_dir=memories_dir)
+    with _fs_utils.file_lock(file_path):
+        return _mutate_curated_memory_locked(act, key, file_path, limit, content, old_text, memories_dir)
+
+
+def _mutate_curated_memory_locked(
+    act: str,
+    key: str,
+    file_path: str,
+    limit: int,
+    content: str,
+    old_text: str,
+    memories_dir: Optional[str],
+) -> dict[str, Any]:
     entries = _load_curated_entries(key, memories_dir=memories_dir)
 
     if act == "add":
@@ -461,6 +616,12 @@ def mutate_curated_memory(
         if not new_entry:
             raise ValueError("content must not be empty for action='replace'.")
         _validate_safe_memory_text(new_entry)
+        new_low = new_entry.lower()
+        for other_idx, other in enumerate(entries):
+            if other_idx != idx and other.lower() == new_low:
+                raise ValueError(
+                    "Replacement entry duplicates another existing entry. Remove one instead."
+                )
         old_entry = entries[idx]
         candidate = list(entries)
         candidate[idx] = new_entry
@@ -535,15 +696,26 @@ def save_memory(
     text = (content or "").strip()
     if not text:
         raise ValueError("content must not be empty")
+    if len(text) > 16_000:
+        raise ValueError("content must not exceed 16,000 characters.")
     _validate_safe_memory_text(text)
     cat = _normalize_category(category)
     norm_tags = _normalize_tags(tags)
+    if len(norm_tags) > 500:
+        raise ValueError("tags must not exceed 500 characters.")
+    if norm_tags:
+        _validate_safe_memory_text(norm_tags)
     proj = (project or "").strip()
+    if len(proj) > 200:
+        raise ValueError("project must not exceed 200 characters.")
+    if proj:
+        _validate_safe_memory_text(proj)
     imp = _clamp_importance(importance)
     now = _now_iso()
 
     conn = connect(db_path)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         text_low = text.lower()
         candidates = conn.execute(
             """
@@ -561,6 +733,8 @@ def save_memory(
             merged_tags = _normalize_tags(
                 f"{dup['tags']}, {norm_tags}" if norm_tags else dup["tags"]
             )
+            if len(merged_tags) > 500:
+                raise ValueError("tags must not exceed 500 characters.")
             conn.execute(
                 """
                 UPDATE memories
@@ -605,6 +779,7 @@ def update_memory(
     mem_id = int(memory_id)
     conn = connect(db_path)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute(
             "SELECT * FROM memories WHERE id = ?", (mem_id,)
         ).fetchone()
@@ -616,6 +791,8 @@ def update_memory(
             cleaned = content.strip()
             if not cleaned:
                 raise ValueError("content must not be empty")
+            if len(cleaned) > 16_000:
+                raise ValueError("content must not exceed 16,000 characters.")
             _validate_safe_memory_text(cleaned)
             new_content = cleaned
 
@@ -627,9 +804,19 @@ def update_memory(
         new_tags = (
             _normalize_tags(tags) if tags is not None else existing["tags"]
         )
-        new_project = (
-            project.strip() if project is not None else existing["project"]
-        )
+        if tags is not None:
+            if len(new_tags) > 500:
+                raise ValueError("tags must not exceed 500 characters.")
+            if new_tags:
+                _validate_safe_memory_text(new_tags)
+        new_project = existing["project"]
+        if project is not None:
+            proj_clean = project.strip()
+            if len(proj_clean) > 200:
+                raise ValueError("project must not exceed 200 characters.")
+            if proj_clean:
+                _validate_safe_memory_text(proj_clean)
+            new_project = proj_clean
         new_importance = (
             _clamp_importance(importance)
             if importance is not None
@@ -709,9 +896,10 @@ def _run_like_query(
     if terms:
         term_clauses = []
         for term in terms[:8]:
-            pattern = f"%{term}%"
+            pattern = f"%{_escape_like(term.lower())}%"
             term_clauses.append(
-                "(LOWER(content) LIKE LOWER(?) OR LOWER(tags) LIKE LOWER(?) OR LOWER(project) LIKE LOWER(?) OR LOWER(category) LIKE LOWER(?))"
+                "(UNICODE_LOWER(content) LIKE ? ESCAPE '\\' OR UNICODE_LOWER(tags) LIKE ? ESCAPE '\\' "
+                "OR UNICODE_LOWER(project) LIKE ? ESCAPE '\\' OR UNICODE_LOWER(category) LIKE ? ESCAPE '\\')"
             )
             params.extend([pattern, pattern, pattern, pattern])
         where.append("(" + " OR ".join(term_clauses) + ")")
@@ -829,7 +1017,12 @@ def set_profile(
     clean_key = (key or "").strip()
     if not clean_key:
         raise ValueError("key must not be empty")
+    if len(clean_key) > 128:
+        raise ValueError("key must not exceed 128 characters")
+    _validate_safe_memory_text(clean_key)
     clean_value = "" if value is None else str(value).strip()
+    if len(clean_value) > 2000:
+        raise ValueError("profile value must not exceed 2000 characters")
     if clean_value:
         _validate_safe_memory_text(clean_value)
     conn = connect(db_path)
@@ -840,6 +1033,14 @@ def set_profile(
             )
             conn.commit()
             return {"key": clean_key, "deleted": cur.rowcount > 0, "value": ""}
+        conn.execute("BEGIN IMMEDIATE")
+        existing_key = conn.execute(
+            "SELECT 1 FROM user_profile WHERE key = ?", (clean_key,)
+        ).fetchone()
+        if not existing_key:
+            total_keys = int(conn.execute("SELECT COUNT(*) FROM user_profile").fetchone()[0])
+            if total_keys >= 100:
+                raise ValueError("user_profile limit reached (max 100 keys).")
         now = _now_iso()
         conn.execute(
             """
@@ -868,13 +1069,14 @@ def _extract_entry_text(entry: dict[str, Any]) -> str:
     if not parts:
         return ""
     text = "\n".join(parts)
-    req_match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", text, flags=re.S)
-    if req_match:
-        text = req_match.group(1).strip()
-    else:
-        text = re.sub(
-            r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", text, flags=re.S
-        ).strip()
+    if str(entry.get("type") or "") == "USER_INPUT":
+        req_match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", text, flags=re.S)
+        if req_match:
+            text = req_match.group(1).strip()
+        else:
+            text = re.sub(
+                r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", text, flags=re.S
+            ).strip()
     return re.sub(r"\s+", " ", text)
 
 
@@ -901,6 +1103,45 @@ def _make_snippet(text: str, terms: list[str], max_len: int = 350) -> str:
     return snippet
 
 
+_NORMALIZED_SENSITIVE_KEYS = {
+    "token", "bottoken", "password", "passwd", "passphrase", "dbpass", "dbpassword",
+    "secret", "secretkey", "signingkey", "clientsecret", "webhooksecret", "signingsecret",
+    "apikey", "xapikey", "authorization", "proxyauthorization", "bearer", "cookie", "setcookie",
+    "privatekey", "accesstoken", "refreshtoken", "authtoken", "sessiontoken",
+}
+_NORMALIZED_SENSITIVE_SUFFIXES = (
+    "token", "secret", "secretkey", "signingkey", "apikey",
+    "password", "passwd", "passphrase", "privatekey", "cookie",
+)
+
+
+def _is_sensitive_arg_key(key: str) -> bool:
+    low = key.lower()
+    if low in _SENSITIVE_ARG_KEYS or low.endswith(_SENSITIVE_ARG_SUFFIXES):
+        return True
+    norm = re.sub(r"[-_]", "", low)
+    return norm in _NORMALIZED_SENSITIVE_KEYS or norm.endswith(_NORMALIZED_SENSITIVE_SUFFIXES)
+
+
+def _redact_obj_recursive(obj: Any, _depth: int = 0) -> Any:
+    if _depth >= 32:
+        return "<TRUNCATED_DEPTH>"
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if _is_sensitive_arg_key(ks):
+                out[ks] = "<REDACTED_SECRET>"
+            else:
+                out[ks] = _redact_obj_recursive(v, _depth + 1)
+        return out
+    if isinstance(obj, list):
+        return [_redact_obj_recursive(x, _depth + 1) for x in obj]
+    if isinstance(obj, str):
+        return redact_secrets(obj)
+    return obj
+
+
 def _summarize_tool_calls(tool_calls: Any, max_chars: int = 1200) -> str:
     if not isinstance(tool_calls, list) or not tool_calls:
         return ""
@@ -913,38 +1154,66 @@ def _summarize_tool_calls(tool_calls: Any, max_chars: int = 1200) -> str:
         arg_parts: list[str] = []
         if isinstance(args, dict):
             for k, v in args.items():
+                key_str = str(k)
+                if _is_sensitive_arg_key(key_str):
+                    arg_parts.append(f'{key_str}="<REDACTED_SECRET>"')
+                    continue
                 if isinstance(v, str):
-                    val = re.sub(r"\s+", " ", v.strip())
+                    val = redact_secrets(re.sub(r"\s+", " ", v.strip()))
                     if len(val) > 100:
                         val = val[:99].rstrip() + "…"
-                    arg_parts.append(f'{k}="{val}"')
+                    arg_parts.append(f'{key_str}="{val}"')
                 elif isinstance(v, (int, float, bool)) or v is None:
-                    arg_parts.append(f"{k}={v}")
+                    arg_parts.append(f"{key_str}={v}")
                 else:
-                    s = json.dumps(v, ensure_ascii=False)
+                    s = redact_secrets(json.dumps(_redact_obj_recursive(v), ensure_ascii=False))
                     if len(s) > 100:
                         s = s[:99].rstrip() + "…"
-                    arg_parts.append(f"{k}={s}")
+                    arg_parts.append(f"{key_str}={s}")
         if arg_parts:
             rendered_calls.append(f"{tc_name}({', '.join(arg_parts)})")
         else:
             rendered_calls.append(f"{tc_name}()")
-        summary = f"[tools: {'; '.join(rendered_calls)}]"
+        summary = redact_secrets(f"[tools: {'; '.join(rendered_calls)}]")
         if len(summary) >= max_chars:
-            return redact_secrets(summary[: max_chars - 1].rstrip() + "…]")
+            return summary[: max_chars - 1].rstrip() + "…]"
     if not rendered_calls:
         return ""
     return redact_secrets(f"[tools: {'; '.join(rendered_calls)}]")
 
 
-def _parse_transcript_for_index(path: str) -> tuple[list[tuple[int, str, str, str, str]], str, str]:
+def _parse_transcript_for_index(
+    path: str, expected_lst: Optional[os.stat_result] = None
+) -> tuple[list[tuple[int, str, str, str, str]], str, str]:
     rows: list[tuple[int, str, str, str, str]] = []
     started_at = ""
     updated_at = ""
     fallback_step = 0
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
+    max_line_bytes = 4 * 1024 * 1024
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, open_flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise OSError(f"Refused non-regular transcript file: {path}")
+        if expected_lst is not None and (
+            fst.st_ino != expected_lst.st_ino or fst.st_dev != expected_lst.st_dev
+        ):
+            raise OSError(f"Transcript file changed during open: {path}")
+    except Exception:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as fh:
+        while True:
+            raw_bytes = fh.readline(max_line_bytes + 1)
+            if not raw_bytes:
+                break
+            if len(raw_bytes) > max_line_bytes:
+                # Drain rest of overlong line without keeping it in RAM
+                while raw_bytes and not raw_bytes.endswith(b"\n"):
+                    raw_bytes = fh.readline(max_line_bytes + 1)
+                continue
+            line = raw_bytes.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             try:
@@ -974,14 +1243,20 @@ def _parse_transcript_for_index(path: str) -> tuple[list[tuple[int, str, str, st
                 continue
             if not text:
                 continue
-            text = redact_secrets(text)
+            text = redact_secrets(text).encode("utf-8", errors="replace").decode("utf-8")
             if len(text) > MAX_INDEXED_MESSAGE_CHARS:
                 text = text[:MAX_INDEXED_MESSAGE_CHARS]
             step_idx = entry.get("step_index")
-            if not isinstance(step_idx, int):
+            if (
+                not isinstance(step_idx, int)
+                or isinstance(step_idx, bool)
+                or step_idx < 0
+                or step_idx > 9_000_000_000_000_000_000
+            ):
                 step_idx = fallback_step
-            fallback_step = max(fallback_step, step_idx + 1)
-            created_at = str(entry.get("created_at", ""))
+            fallback_step = min(9_000_000_000_000_000_000, max(fallback_step, step_idx + 1))
+            raw_created = entry.get("created_at")
+            created_at = raw_created.strip() if isinstance(raw_created, str) else ""
             if created_at:
                 if not started_at:
                     started_at = created_at
@@ -994,19 +1269,46 @@ def sync_sessions(
     brain_dir: Optional[str] = None, db_path: Optional[str] = None
 ) -> dict[str, int]:
     root = os.path.expanduser(brain_dir or DEFAULT_BRAIN_DIR)
-    pattern = os.path.join(root, "*", ".system_generated", "logs", "transcript.jsonl")
-    files = glob.glob(pattern)
-
     conn = connect(db_path)
     try:
+        root_readable = os.path.isdir(root)
+        has_entries = False
+        if root_readable:
+            try:
+                with os.scandir(root) as it:
+                    has_entries = next(it, None) is not None
+            except OSError:
+                root_readable = False
+        if not root_readable or not has_entries:
+            total_sessions = int(
+                conn.execute("SELECT COUNT(*) FROM indexed_sessions").fetchone()[0]
+            )
+            total_messages = int(
+                conn.execute("SELECT COUNT(*) FROM session_messages").fetchone()[0]
+            )
+            return {
+                "scanned": 0,
+                "indexed": 0,
+                "skipped": 0,
+                "removed": 0,
+                "total_sessions": total_sessions,
+                "total_messages": total_messages,
+            }
+
+        real_root = os.path.realpath(root)
+        real_root_prefix = real_root + os.sep
+        pattern = os.path.join(glob.escape(root), "*", ".system_generated", "logs", "transcript.jsonl")
+        files = glob.glob(pattern)
+
         existing_rows = conn.execute(
-            "SELECT conversation_id, mtime, size, parser_version FROM indexed_sessions"
+            "SELECT conversation_id, file_path, mtime, size, parser_version FROM indexed_sessions"
         ).fetchall()
         existing = {
             str(r["conversation_id"]): (
                 float(r["mtime"]),
                 int(r["size"]),
                 int(r["parser_version"] if r["parser_version"] is not None else 1),
+                str(r["file_path"] or ""),
             )
             for r in existing_rows
         }
@@ -1015,17 +1317,24 @@ def sync_sessions(
         indexed = 0
         skipped = 0
         seen_ids: set[str] = set()
+        parsed_batch: list[tuple[str, str, float, int, str, str, list[tuple[int, str, str, str, str]]]] = []
 
+        # Parse changed transcripts BEFORE opening a SQLite write transaction
         for path in files:
             scanned += 1
             conv_id = os.path.basename(
                 os.path.dirname(os.path.dirname(os.path.dirname(path)))
             )
-            seen_ids.add(conv_id)
             try:
-                st = os.stat(path)
+                lst = os.lstat(path)
             except OSError:
                 continue
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                continue
+            if not os.path.realpath(path).startswith(real_root_prefix):
+                continue
+            seen_ids.add(conv_id)
+            st = lst
             prev = existing.get(conv_id)
             if (
                 prev
@@ -1037,53 +1346,74 @@ def sync_sessions(
                 continue
 
             try:
-                msgs, started_at, updated_at = _parse_transcript_for_index(path)
-            except OSError:
+                msgs, started_at, updated_at = _parse_transcript_for_index(path, expected_lst=lst)
+            except (OSError, ValueError, RecursionError):
+                continue
+            parsed_batch.append((conv_id, path, st.st_mtime, st.st_size, started_at, updated_at, msgs))
+
+        for conv_id, path, mtime_val, size_val, started_at, updated_at, msgs in parsed_batch:
+            sp_name = f"sp_idx_{indexed}"
+            conn.execute(f"SAVEPOINT {sp_name}")
+            try:
+                conn.execute(
+                    "DELETE FROM session_messages WHERE conversation_id = ?", (conv_id,)
+                )
+                if msgs:
+                    conn.executemany(
+                        """
+                        INSERT INTO session_messages
+                            (conversation_id, step_index, role, msg_type, created_at, content)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (conv_id, step_idx, role, msg_type, created_at, text)
+                            for (step_idx, role, msg_type, created_at, text) in msgs
+                        ],
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO indexed_sessions
+                        (conversation_id, file_path, mtime, size, started_at, updated_at, message_count, parser_version)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(conversation_id) DO UPDATE SET
+                        file_path = excluded.file_path,
+                        mtime = excluded.mtime,
+                        size = excluded.size,
+                        started_at = excluded.started_at,
+                        updated_at = excluded.updated_at,
+                        message_count = excluded.message_count,
+                        parser_version = excluded.parser_version
+                    """,
+                    (
+                        conv_id,
+                        path,
+                        mtime_val,
+                        size_val,
+                        started_at,
+                        updated_at,
+                        len(msgs),
+                        TRANSCRIPT_PARSER_VERSION,
+                    ),
+                )
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                indexed += 1
+            except (sqlite3.Error, OverflowError, ValueError):
+                conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
                 continue
 
-            conn.execute(
-                "DELETE FROM session_messages WHERE conversation_id = ?", (conv_id,)
-            )
-            if msgs:
-                conn.executemany(
-                    """
-                    INSERT INTO session_messages
-                        (conversation_id, step_index, role, msg_type, created_at, content)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    [
-                        (conv_id, step_idx, role, msg_type, created_at, text)
-                        for (step_idx, role, msg_type, created_at, text) in msgs
-                    ],
-                )
-            conn.execute(
-                """
-                INSERT INTO indexed_sessions
-                    (conversation_id, file_path, mtime, size, started_at, updated_at, message_count, parser_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(conversation_id) DO UPDATE SET
-                    file_path = excluded.file_path,
-                    mtime = excluded.mtime,
-                    size = excluded.size,
-                    started_at = excluded.started_at,
-                    updated_at = excluded.updated_at,
-                    message_count = excluded.message_count,
-                    parser_version = excluded.parser_version
-                """,
-                (
-                    conv_id,
-                    path,
-                    st.st_mtime,
-                    st.st_size,
-                    started_at,
-                    updated_at,
-                    len(msgs),
-                    TRANSCRIPT_PARSER_VERSION,
-                ),
-            )
-            indexed += 1
-
-        stale_ids = [cid for cid in existing.keys() if cid not in seen_ids]
+        stale_ids: list[str] = []
+        for cid, meta in existing.items():
+            if cid in seen_ids or not meta[3]:
+                continue
+            if not os.path.realpath(meta[3]).startswith(real_root_prefix):
+                continue
+            try:
+                os.lstat(meta[3])
+            except FileNotFoundError:
+                stale_ids.append(cid)
+            except OSError:
+                continue
         for cid in stale_ids:
             conn.execute("DELETE FROM session_messages WHERE conversation_id = ?", (cid,))
             conn.execute("DELETE FROM indexed_sessions WHERE conversation_id = ?", (cid,))
@@ -1109,13 +1439,41 @@ def sync_sessions(
         conn.close()
 
 
-def _normalize_before_bound(value: Optional[str]) -> str:
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
+
+
+def _validate_iso_bound(value: Optional[str], field: str) -> str:
     raw = (value or "").strip()
     if not raw:
         return ""
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
-        return f"{raw}T23:59:59Z"
+    if _ISO_DATE_RE.fullmatch(raw):
+        dt.date.fromisoformat(raw)
+        return raw
+    if not _ISO_DATETIME_RE.fullmatch(raw):
+        raise ValueError(f"Invalid {field} ISO date/datetime: {value!r}")
+    candidate = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt.datetime.fromisoformat(candidate)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {field} ISO date/datetime: {value!r}") from exc
     return raw
+
+
+def _normalize_before_bound(value: Optional[str]) -> tuple[str, bool]:
+    """Return (bound_iso, is_exclusive)."""
+    raw = _validate_iso_bound(value, "before")
+    if not raw:
+        return "", False
+    if _ISO_DATE_RE.fullmatch(raw):
+        d = dt.date.fromisoformat(raw)
+        if d == dt.date.max:
+            return "", False
+        next_day = d + dt.timedelta(days=1)
+        return f"{next_day.isoformat()}T00:00:00Z", True
+    return raw, False
 
 
 def _query_session_hits(
@@ -1130,10 +1488,12 @@ def _query_session_hits(
     include_tools: bool = True,
 ) -> list[sqlite3.Row]:
     clean_role = (role_filter or "").strip().lower()
-    if clean_role not in ("user", "assistant", "tool"):
-        clean_role = ""
-    clean_after = (after or "").strip()
-    clean_before = _normalize_before_bound(before)
+    if clean_role and clean_role not in ("user", "assistant", "tool"):
+        raise ValueError(
+            f"Invalid role_filter {role_filter!r}: expected 'user', 'assistant', or 'tool'."
+        )
+    clean_after = _validate_iso_bound(after, "after")
+    clean_before, before_exclusive = _normalize_before_bound(before)
     clean_conv = (conversation_id or "").strip()
 
     extra_where: list[str] = []
@@ -1147,10 +1507,11 @@ def _query_session_hits(
         extra_where.append("sm.conversation_id = ?")
         extra_params.append(clean_conv)
     if clean_after:
-        extra_where.append("sm.created_at >= ?")
+        extra_where.append("sm.created_at != '' AND julianday(sm.created_at) >= julianday(?)")
         extra_params.append(clean_after)
     if clean_before:
-        extra_where.append("sm.created_at <= ?")
+        op = "<" if before_exclusive else "<="
+        extra_where.append(f"sm.created_at != '' AND julianday(sm.created_at) {op} julianday(?)")
         extra_params.append(clean_before)
 
     def _run_fts(expr: str) -> list[sqlite3.Row]:
@@ -1189,8 +1550,8 @@ def _query_session_hits(
     if terms:
         clauses = []
         for term in terms[:8]:
-            clauses.append("LOWER(sm.content) LIKE LOWER(?)")
-            params.append(f"%{term}%")
+            clauses.append("UNICODE_LOWER(sm.content) LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(term.lower())}%")
         where.append("(" + " OR ".join(clauses) + ")")
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
     params.append(fetch_limit)
@@ -1281,25 +1642,37 @@ def session_search(
         results: list[dict[str, Any]] = []
         for grp in ranked_sessions[:safe_limit]:
             cid = grp["conversation_id"]
-            conv_rows = conn.execute(
+            anchor_step = grp["best_step_index"]
+            anchor_id = grp["best_msg_id"]
+            before_rows = list(
+                reversed(
+                    conn.execute(
+                        """
+                        SELECT id, step_index, role, created_at, content
+                        FROM session_messages
+                        WHERE conversation_id = ?
+                          AND (step_index < ? OR (step_index = ? AND id < ?))
+                        ORDER BY step_index DESC, id DESC
+                        LIMIT ?
+                        """,
+                        (cid, anchor_step, anchor_step, anchor_id, safe_window),
+                    ).fetchall()
+                )
+            ) if safe_window > 0 else []
+            at_and_after_rows = conn.execute(
                 """
                 SELECT id, step_index, role, created_at, content
                 FROM session_messages
                 WHERE conversation_id = ?
+                  AND (step_index > ? OR (step_index = ? AND id >= ?))
                 ORDER BY step_index ASC, id ASC
+                LIMIT ?
                 """,
-                (cid,),
+                (cid, anchor_step, anchor_step, anchor_id, safe_window + 1),
             ).fetchall()
-
-            anchor_pos = 0
-            for idx, r in enumerate(conv_rows):
-                if int(r["id"]) == grp["best_msg_id"]:
-                    anchor_pos = idx
-                    break
-            start = max(0, anchor_pos - safe_window)
-            end = min(len(conv_rows), anchor_pos + safe_window + 1)
+            conv_slice = before_rows + at_and_after_rows
             window = []
-            for r in conv_rows[start:end]:
+            for r in conv_slice:
                 mid = int(r["id"])
                 is_match = mid in grp["matched_ids"]
                 text = _make_snippet(str(r["content"]), terms, max_len=350)
