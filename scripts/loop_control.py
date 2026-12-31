@@ -4,26 +4,37 @@
 Enables Hermes-style mid-loop steering and real cancellation from external
 controllers (e.g. `telegram_bridge.py`) into `PreInvocation` / `PostInvocation`
 hooks with zero external dependencies and strict atomic writes:
-  - `steer/<safe_conv_id>.json`  — queued mid-loop user steering messages
-  - `cancel/<safe_conv_id>.json` — pending `/stop` termination flag
+  - `steer/<safe_conv_id>.json`    — queued mid-loop user steering messages
+  - `cancel/<safe_conv_id>.json`   — pending `/stop` termination flag
+  - `headless/<safe_conv_id>.json` — marks conversations driven headlessly (Telegram/cron)
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
+import math
 import os
 import re
+import sys
 import threading
 import time
 import uuid
 from typing import Any, Optional
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import _fs_utils  # noqa: E402
 
 DEFAULT_LOOP_CONTROL_DIR = os.path.expanduser(
     "~/.gemini/config/plugin-data/agy-hermes-kit/loop_control"
 )
 MAX_STEER_QUEUE = 20
 DEFAULT_CANCEL_MAX_AGE_S = 300.0
+DEFAULT_HEADLESS_TTL_S = 86400.0
 _LOCK = threading.Lock()
 
 
@@ -38,7 +49,9 @@ def get_control_dir(control_dir: Optional[str] = None) -> str:
 
 def _safe_id(conv_id: str) -> str:
     raw = str(conv_id or "default").strip() or "default"
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", raw)[:120] or "default"
+    prefix = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw)[:96].strip("._-") or "default"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}_{digest}"
 
 
 def _now_iso() -> str:
@@ -53,14 +66,12 @@ def _cancel_path(conv_id: str, control_dir: Optional[str] = None) -> str:
     return os.path.join(get_control_dir(control_dir), "cancel", f"{_safe_id(conv_id)}.json")
 
 
+def _headless_path(conv_id: str, control_dir: Optional[str] = None) -> str:
+    return os.path.join(get_control_dir(control_dir), "headless", f"{_safe_id(conv_id)}.json")
+
+
 def _atomic_write_json(path: str, payload: Any) -> None:
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    _fs_utils.atomic_write_json(path, payload, mode=0o600)
 
 
 def enqueue_steer(
@@ -79,7 +90,7 @@ def enqueue_steer(
         "source": str(source or "telegram"),
         "created_at": _now_iso(),
     }
-    with _LOCK:
+    with _fs_utils.file_lock(path):
         items: list[dict[str, Any]] = []
         if os.path.isfile(path):
             try:
@@ -101,7 +112,7 @@ def pop_steer_messages(
     control_dir: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     path = _steer_path(conv_id, control_dir=control_dir)
-    with _LOCK:
+    with _fs_utils.file_lock(path):
         if not os.path.isfile(path):
             return []
         claim = f"{path}.{os.getpid()}.{threading.get_ident()}.claim"
@@ -124,6 +135,19 @@ def pop_steer_messages(
                 pass
 
 
+def clear_steer(
+    conv_id: str,
+    control_dir: Optional[str] = None,
+) -> None:
+    path = _steer_path(conv_id, control_dir=control_dir)
+    with _fs_utils.file_lock(path):
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
 def request_cancel(
     conv_id: str,
     reason: str = "Stopped via /stop.",
@@ -135,7 +159,7 @@ def request_cancel(
         "created_at": _now_iso(),
         "epoch": time.time(),
     }
-    with _LOCK:
+    with _fs_utils.file_lock(path):
         _atomic_write_json(path, payload)
     return payload
 
@@ -146,7 +170,7 @@ def consume_cancel(
     control_dir: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     path = _cancel_path(conv_id, control_dir=control_dir)
-    with _LOCK:
+    with _fs_utils.file_lock(path):
         if not os.path.isfile(path):
             return None
         claim = f"{path}.{os.getpid()}.{threading.get_ident()}.claim"
@@ -158,13 +182,19 @@ def consume_cancel(
             with open(claim, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
             if not isinstance(data, dict):
-                return None
-            epoch = float(data.get("epoch") or 0.0)
+                return {"reason": "Stopped via /stop (corrupt cancel marker)."}
+            raw_epoch = data.get("epoch")
+            if raw_epoch is None or isinstance(raw_epoch, bool) or raw_epoch == "":
+                return {"reason": "Stopped via /stop (corrupt cancel marker)."}
+            epoch = float(raw_epoch)
+            if not math.isfinite(epoch):
+                return {"reason": "Stopped via /stop (corrupt cancel marker)."}
             if epoch > 0.0 and (time.time() - epoch) <= float(max_age_s):
                 return data
             return None
         except Exception:
-            return None
+            sys.stderr.write(f"[hermes-loop-control] Corrupt cancel marker for {conv_id!r}; treating as cancel.\n")
+            return {"reason": "Stopped via /stop (corrupt cancel marker)."}
         finally:
             try:
                 os.remove(claim)
@@ -177,7 +207,204 @@ def clear_cancel(
     control_dir: Optional[str] = None,
 ) -> None:
     path = _cancel_path(conv_id, control_dir=control_dir)
-    with _LOCK:
+    with _fs_utils.file_lock(path):
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def mark_headless(
+    conv_id: str,
+    source: str = "telegram",
+    ttl_s: float = DEFAULT_HEADLESS_TTL_S,
+    control_dir: Optional[str] = None,
+) -> dict[str, Any]:
+    path = _headless_path(conv_id, control_dir=control_dir)
+    payload: dict[str, Any] = {
+        "source": str(source or "telegram").strip() or "telegram",
+        "created_at": _now_iso(),
+        "epoch": time.time(),
+        "ttl_s": float(ttl_s),
+    }
+    with _fs_utils.file_lock(path):
+        _atomic_write_json(path, payload)
+    return payload
+
+
+def is_headless(
+    conv_id: str,
+    control_dir: Optional[str] = None,
+) -> bool:
+    if os.environ.get("HERMES_HEADLESS_MODE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    path = _headless_path(conv_id, control_dir=control_dir)
+    with _fs_utils.file_lock(path):
+        if not os.path.isfile(path):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                return True
+            raw_epoch = data.get("epoch")
+            if raw_epoch is None or isinstance(raw_epoch, bool):
+                return True
+            epoch = float(raw_epoch)
+            raw_ttl = data.get("ttl_s")
+            if isinstance(raw_ttl, bool):
+                return True
+            ttl_s = DEFAULT_HEADLESS_TTL_S if raw_ttl is None else float(raw_ttl)
+            if not math.isfinite(epoch) or not math.isfinite(ttl_s):
+                return True
+            if epoch > 0.0 and (time.time() - epoch) <= ttl_s:
+                return True
+        except Exception:
+            return True
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return False
+
+
+def _review_path(conv_id: str, control_dir: Optional[str] = None) -> str:
+    return os.path.join(get_control_dir(control_dir), "review", f"{_safe_id(conv_id)}.json")
+
+
+def mark_background_review(
+    conv_id: str,
+    ttl_s: float = DEFAULT_HEADLESS_TTL_S,
+    control_dir: Optional[str] = None,
+) -> dict[str, Any]:
+    path = _review_path(conv_id, control_dir=control_dir)
+    payload: dict[str, Any] = {
+        "created_at": _now_iso(),
+        "epoch": time.time(),
+        "ttl_s": float(ttl_s),
+    }
+    with _fs_utils.file_lock(path):
+        _atomic_write_json(path, payload)
+    return payload
+
+
+def _check_non_headless_marker(path: str) -> bool:
+    with _fs_utils.file_lock(path):
+        if not os.path.isfile(path):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                return False
+            raw_epoch = data.get("epoch")
+            if raw_epoch is None or isinstance(raw_epoch, bool):
+                return False
+            epoch = float(raw_epoch)
+            raw_ttl = data.get("ttl_s")
+            if isinstance(raw_ttl, bool):
+                return False
+            ttl_s = DEFAULT_HEADLESS_TTL_S if raw_ttl is None else float(raw_ttl)
+            if not math.isfinite(epoch) or not math.isfinite(ttl_s):
+                return False
+            if epoch > 0.0 and (time.time() - epoch) <= ttl_s:
+                return True
+        except Exception:
+            return False
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return False
+
+
+def is_background_review(
+    conv_id: str,
+    control_dir: Optional[str] = None,
+) -> bool:
+    return _check_non_headless_marker(_review_path(conv_id, control_dir=control_dir))
+
+
+def _no_review_path(conv_id: str, control_dir: Optional[str] = None) -> str:
+    return os.path.join(get_control_dir(control_dir), "no_review", f"{_safe_id(conv_id)}.json")
+
+
+def mark_no_review(
+    conv_id: str,
+    ttl_s: float = DEFAULT_HEADLESS_TTL_S,
+    control_dir: Optional[str] = None,
+) -> dict[str, Any]:
+    path = _no_review_path(conv_id, control_dir=control_dir)
+    payload: dict[str, Any] = {
+        "created_at": _now_iso(),
+        "epoch": time.time(),
+        "ttl_s": float(ttl_s),
+    }
+    with _fs_utils.file_lock(path):
+        _atomic_write_json(path, payload)
+    return payload
+
+
+def is_no_review(
+    conv_id: str,
+    control_dir: Optional[str] = None,
+) -> bool:
+    return _check_non_headless_marker(_no_review_path(conv_id, control_dir=control_dir))
+
+
+def has_any_active_headless(control_dir: Optional[str] = None) -> bool:
+    """Return True if any unexpired (or corrupt) headless marker exists."""
+    if os.environ.get("HERMES_HEADLESS_MODE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    hl_dir = os.path.join(get_control_dir(control_dir), "headless")
+    if not os.path.isdir(hl_dir):
+        return False
+    try:
+        names = [n for n in os.listdir(hl_dir) if n.endswith(".json")]
+    except OSError:
+        return True
+    now = time.time()
+    for name in names:
+        path = os.path.join(hl_dir, name)
+        try:
+            with _fs_utils.file_lock(path):
+                if not os.path.isfile(path):
+                    continue
+                try:
+                    with open(path, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    if not isinstance(data, dict):
+                        return True
+                    raw_epoch = data.get("epoch")
+                    if raw_epoch is None or isinstance(raw_epoch, bool):
+                        return True
+                    epoch = float(raw_epoch)
+                    raw_ttl = data.get("ttl_s")
+                    if isinstance(raw_ttl, bool):
+                        return True
+                    ttl_s = DEFAULT_HEADLESS_TTL_S if raw_ttl is None else float(raw_ttl)
+                    if not math.isfinite(epoch) or not math.isfinite(ttl_s):
+                        return True
+                    if epoch > 0.0 and (now - epoch) <= ttl_s:
+                        return True
+                except Exception:
+                    return True
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        except OSError:
+            return True
+    return False
+
+
+def clear_headless(
+    conv_id: str,
+    control_dir: Optional[str] = None,
+) -> None:
+    path = _headless_path(conv_id, control_dir=control_dir)
+    with _fs_utils.file_lock(path):
         try:
             if os.path.isfile(path):
                 os.remove(path)
