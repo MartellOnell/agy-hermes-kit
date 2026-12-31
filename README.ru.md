@@ -10,6 +10,14 @@
 git clone https://github.com/MartellOnell/agy-hermes-kit.git ~/.gemini/config/plugins/agy-hermes-kit
 ```
 
+Для пользователей `agy` CLI также доступна установка командой:
+
+```bash
+agy plugin install https://github.com/MartellOnell/agy-hermes-kit
+# или из локальной копии:
+agy plugin install ./agy-hermes-kit
+```
+
 Для локальной разработки можно синхронизировать репозиторий в каталог плагина командой `./scripts/deploy_local.sh`.
 
 ## Что внутри
@@ -19,7 +27,7 @@ git clone https://github.com/MartellOnell/agy-hermes-kit.git ~/.gemini/config/pl
      - `memory(action="add"|"replace"|"remove", target="memory"|"user", content?, old_text?)` — точное обновление и удаление записей, защита от дубликатов, переполнения лимита, секретов (токенов/ключей) и prompt-injection маркеров.
      - `memory_read(target="all"|"memory"|"user")` — просмотр записей и заполненности лимитов (`X/Y chars (Z%)`).
    - **Tier 2 — полнотекстовый FTS5-индекс по ВСЕЙ истории диалогов (`session_search`)**:
-     - Инкрементально индексирует все локальные `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` (включая сводки `tool_calls` с маскировкой секретов и авто-переиндексацией по `parser_version`) в SQLite FTS5 (`unicode61`) и возвращает BM25-ранжированные окна переписки (`±context_window` соседних сообщений) со ссылками `conversation://`.
+     - Инкрементально индексирует все локальные `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain` и `~/.gemini/antigravity-ide/brain` (`*/.system_generated/logs/transcript.jsonl`, переопределяется через `HERMES_BRAIN_DIR` / `HERMES_BRAIN_DIRS`; включая сводки `tool_calls` с маскировкой секретов и авто-переиндексацией по `parser_version`) в SQLite FTS5 (`unicode61`) и возвращает BM25-ранжированные окна переписки (`±context_window` соседних сообщений) со ссылками `conversation://`.
      - Поддерживает фильтры `role_filter="user"|"assistant"|"tool"`, `after`, `before`, `conversation_id`, `include_tools`.
    - **Структурированный архив** (`~/.gemini/config/plugin-data/agy-hermes-kit/memory.db`):
      - `memory_save` (с дедупликацией), `memory_update`, `memory_search`, `memory_list_recent`, `memory_delete`, плюс совместимые `memory_get_profile`, `memory_set_profile`, `memory_search_transcripts`.
@@ -82,6 +90,8 @@ python3 ~/.gemini/config/plugins/agy-hermes-kit/scripts/install_sidecar.py routi
 ```
 
 После установки откройте вкладку **Automations** в Antigravity App, заполните параметры (если есть), просмотрите запрошенные разрешения и включите sidecar.
+
+> **Примечание для `agy` CLI:** Antigravity CLI не запускает sidecar-процессы App (`sidecar.json` / `agentapi`). В CLI-окружении запускайте `scripts/telegram_bridge.py` и `scripts/cron_daemon.py` напрямую через свой супервизор (`launchd`, `systemd` или `tmux`) с `BRIDGE_BACKEND=agy` — они автоматически используют `~/.gemini/antigravity-cli/brain` (с fallback на каталоги App и IDE; переопределение через `HERMES_BRAIN_DIR` / `HERMES_BRAIN_DIRS`).
 
 ## Безопасность и ToS
 

@@ -19,7 +19,7 @@ import stat
 import tempfile
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 try:
     import fcntl
@@ -30,6 +30,14 @@ DEFAULT_PLUGIN_DATA_DIR = os.path.expanduser(
     "~/.gemini/config/plugin-data/agy-hermes-kit"
 )
 DEFAULT_PRECHECK_KEY_FILE = os.path.join(DEFAULT_PLUGIN_DATA_DIR, ".precheck_key")
+DEFAULT_APP_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity/brain")
+DEFAULT_CLI_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity-cli/brain")
+DEFAULT_IDE_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity-ide/brain")
+DEFAULT_BRAIN_DIRS: tuple[str, ...] = (
+    DEFAULT_APP_BRAIN_DIR,
+    DEFAULT_CLI_BRAIN_DIR,
+    DEFAULT_IDE_BRAIN_DIR,
+)
 
 # Single canonical set of protected Hermes environment variables shared by
 # safety_gate.py, exec_backends.py, and telegram_bridge.py.
@@ -60,6 +68,8 @@ PROTECTED_HERMES_ENV_NAMES = frozenset({
     "HERMES_EXEC_SESSION_TTL_S",
     "HERMES_EXEC_MAX_TRANSFER_BYTES",
     "HERMES_HEADLESS_MODE",
+    "HERMES_BRAIN_DIR",
+    "HERMES_BRAIN_DIRS",
 })
 
 _LOCKS_GUARD = threading.Lock()
@@ -378,3 +388,44 @@ def precheck_hmac_verify(
             return False
         return _record_and_consume_nonce(nonce, ts, max_age_s)
     return True
+
+
+def _dedupe_dirs(paths: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        expanded = os.path.expanduser(raw)
+        key = os.path.abspath(expanded)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(expanded)
+    return result
+
+
+def resolve_brain_dirs(
+    brain_dir: Optional[str] = None,
+    *,
+    default_dirs: Optional[tuple[str, ...]] = None,
+    default_single: Optional[str] = None,
+    expected_default_single: Optional[str] = None,
+) -> list[str]:
+    """Resolve Antigravity brain directories preserving priority order."""
+    if brain_dir and str(brain_dir).strip():
+        return [os.path.expanduser(str(brain_dir))]
+    env_dirs = os.environ.get("HERMES_BRAIN_DIRS", "").strip()
+    if env_dirs:
+        parts = [seg.strip() for seg in env_dirs.split(os.pathsep) if seg.strip()]
+        if parts:
+            return _dedupe_dirs(parts)
+    env_dir = os.environ.get("HERMES_BRAIN_DIR", "").strip()
+    if env_dir:
+        return [os.path.expanduser(env_dir)]
+    if (
+        default_single is not None
+        and expected_default_single is not None
+        and default_single != expected_default_single
+    ):
+        return [os.path.expanduser(default_single)]
+    base = default_dirs if default_dirs is not None else DEFAULT_BRAIN_DIRS
+    return _dedupe_dirs(list(base))

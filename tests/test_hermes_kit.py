@@ -4405,6 +4405,253 @@ class TestSecurityAndBugRegressions(unittest.TestCase):
                     _fs_utils.atomic_write_text(br_bad_ep, raw_payload, mode=0o600)
                     self.assertFalse(loop_control.is_background_review(f"cid_br_bad_{suffix}", control_dir=lc_dir))
 
+    def test_agy_cli_multi_brain_discovery_and_compatibility(self) -> None:
+        # 1. Protected env guards
+        self.assertIn("HERMES_BRAIN_DIR", _fs_utils.PROTECTED_HERMES_ENV_NAMES)
+        self.assertIn("HERMES_BRAIN_DIRS", _fs_utils.PROTECTED_HERMES_ENV_NAMES)
+        dec, _ = safety_gate.check_command("HERMES_BRAIN_DIR=/tmp/x echo hi")
+        self.assertEqual(dec, "deny")
+
+        def _write_transcript(
+            root: str,
+            conv_id: str,
+            lines: list[dict[str, object]],
+            *,
+            filename: str = "transcript.jsonl",
+            mtime: float | None = None,
+        ) -> str:
+            logs_dir = os.path.join(root, conv_id, ".system_generated", "logs")
+            os.makedirs(logs_dir, exist_ok=True)
+            path = os.path.join(logs_dir, filename)
+            with open(path, "w", encoding="utf-8") as fh:
+                for entry in lines:
+                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            if mtime is not None:
+                os.utime(path, (mtime, mtime))
+            return path
+
+        with tempfile.TemporaryDirectory() as td:
+            app_root = os.path.join(td, "app_brain")
+            cli_root = os.path.join(td, "cli_brain")
+            ide_root = os.path.join(td, "ide_brain")
+            missing_root = os.path.join(td, "missing_brain")
+            empty_root = os.path.join(td, "empty_brain")
+            outside_file = os.path.join(td, "outside_transcript.jsonl")
+            os.makedirs(empty_root, exist_ok=True)
+            with open(outside_file, "w", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "USER_INPUT",
+                            "source": "USER_EXPLICIT",
+                            "content": "secret symlink_escape_token",
+                        }
+                    )
+                    + "\n"
+                )
+
+            app_t = _write_transcript(
+                app_root,
+                "conv-app-only",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "created_at": "2026-12-30T10:00:00Z",
+                        "content": "app_surface_marker discussion",
+                    }
+                ],
+                mtime=1_700_000_100.0,
+            )
+            cli_t = _write_transcript(
+                cli_root,
+                "conv-cli-only",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "created_at": "2026-12-30T11:00:00Z",
+                        "content": "cli_surface_marker session",
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "input_tokens": 12000,
+                        "cache_read_tokens": 3000,
+                        "content": "cli reply",
+                    },
+                ],
+                mtime=1_700_000_200.0,
+            )
+            _write_transcript(
+                ide_root,
+                "conv-ide-only",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "created_at": "2026-12-30T12:00:00Z",
+                        "content": "ide_surface_marker notes",
+                    }
+                ],
+                mtime=1_700_000_300.0,
+            )
+            # Duplicate conversation ID across App (older) and CLI (newer)
+            _write_transcript(
+                app_root,
+                "conv-dup",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "content": "dup_old_app_version",
+                    }
+                ],
+                mtime=1_700_000_100.0,
+            )
+            _write_transcript(
+                cli_root,
+                "conv-dup",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "content": "dup_new_cli_version",
+                    }
+                ],
+                mtime=1_700_000_500.0,
+            )
+            # Symlinked transcript inside CLI root must be rejected
+            sym_logs = os.path.join(cli_root, "conv-symlink", ".system_generated", "logs")
+            os.makedirs(sym_logs, exist_ok=True)
+            sym_path = os.path.join(sym_logs, "transcript.jsonl")
+            os.symlink(outside_file, sym_path)
+
+            # 2. memory_store multi-root sync & session_search
+            db_path = os.path.join(td, "memory.db")
+            multi_env = os.pathsep.join([app_root, cli_root, ide_root, missing_root, empty_root])
+            with mock.patch.dict(os.environ, {"HERMES_BRAIN_DIRS": multi_env}, clear=False):
+                os.environ.pop("HERMES_BRAIN_DIR", None)
+                stats = memory_store.sync_sessions(db_path=db_path)
+                self.assertEqual(stats["total_sessions"], 4)
+                self.assertEqual(stats["indexed"], 4)
+
+                self.assertEqual(
+                    memory_store.session_search("app_surface_marker", db_path=db_path)["total_sessions_matched"],
+                    1,
+                )
+                self.assertEqual(
+                    memory_store.session_search("cli_surface_marker", db_path=db_path)["total_sessions_matched"],
+                    1,
+                )
+                self.assertEqual(
+                    memory_store.session_search("ide_surface_marker", db_path=db_path)["total_sessions_matched"],
+                    1,
+                )
+                dup_new = memory_store.session_search("dup_new_cli_version", db_path=db_path)
+                dup_old = memory_store.session_search("dup_old_app_version", db_path=db_path)
+                self.assertEqual(dup_new["total_sessions_matched"], 1)
+                self.assertEqual(dup_old["total_sessions_matched"], 0)
+                sym_res = memory_store.session_search("symlink_escape_token", db_path=db_path)
+                self.assertEqual(sym_res["total_sessions_matched"], 0)
+
+                # Delete CLI session file: prune only CLI session while keeping App/IDE/dup intact
+                os.remove(cli_t)
+                stats_after_del = memory_store.sync_sessions(db_path=db_path)
+                self.assertEqual(stats_after_del["removed"], 1)
+                self.assertEqual(stats_after_del["total_sessions"], 3)
+                self.assertEqual(
+                    memory_store.session_search("app_surface_marker", db_path=db_path)["total_sessions_matched"],
+                    1,
+                )
+                self.assertEqual(
+                    memory_store.session_search("ide_surface_marker", db_path=db_path)["total_sessions_matched"],
+                    1,
+                )
+
+                # Missing/empty roots only: must not prune previously indexed sessions
+                with mock.patch.dict(os.environ, {"HERMES_BRAIN_DIRS": os.pathsep.join([missing_root, empty_root])}, clear=False):
+                    stats_empty = memory_store.sync_sessions(db_path=db_path)
+                    self.assertEqual(stats_empty["scanned"], 0)
+                    self.assertEqual(stats_empty["removed"], 0)
+                    self.assertEqual(stats_empty["total_sessions"], 3)
+
+            # Re-create CLI transcript for explicit single-dir and telegram_bridge tests
+            cli_t = _write_transcript(
+                cli_root,
+                "conv-cli-only",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "content": "cli_surface_marker restored",
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "input_tokens": 12000,
+                        "cache_read_tokens": 3000,
+                        "content": "cli reply",
+                    },
+                ],
+                mtime=1_700_000_600.0,
+            )
+
+            # Explicit brain_dir argument restricts sync strictly to that directory
+            single_db = os.path.join(td, "single.db")
+            single_stats = memory_store.sync_sessions(brain_dir=app_root, db_path=single_db)
+            self.assertEqual(single_stats["total_sessions"], 2)  # conv-app-only + conv-dup
+            self.assertEqual(
+                memory_store.session_search("cli_surface_marker", brain_dir=app_root, db_path=single_db)["total_sessions_matched"],
+                0,
+            )
+
+            # 3. telegram_bridge brain-dir priority, lookup, rollover token count, and symlink guard
+            with mock.patch.object(telegram_bridge, "DEFAULT_BRAIN_DIR", _fs_utils.DEFAULT_APP_BRAIN_DIR), \
+                 mock.patch.object(telegram_bridge, "DEFAULT_CLI_BRAIN_DIR", cli_root), \
+                 mock.patch.object(telegram_bridge, "DEFAULT_IDE_BRAIN_DIR", ide_root), \
+                 mock.patch.dict(os.environ, {"BRIDGE_BACKEND": "agy"}, clear=False):
+                os.environ.pop("HERMES_BRAIN_DIR", None)
+                os.environ.pop("HERMES_BRAIN_DIRS", None)
+                self.assertEqual(telegram_bridge._brain_dir_paths()[0], cli_root)
+                self.assertEqual(telegram_bridge._brain_dir_path(), cli_root)
+                self.assertEqual(
+                    os.path.realpath(telegram_bridge._transcript_path("conv-cli-only") or ""),
+                    os.path.realpath(cli_t),
+                )
+                self.assertEqual(telegram_bridge._read_conv_context_tokens("conv-cli-only"), 15000)
+                self.assertIsNone(telegram_bridge._transcript_path("conv-symlink"))
+
+            with mock.patch.object(telegram_bridge, "DEFAULT_BRAIN_DIR", app_root), \
+                 mock.patch.object(telegram_bridge, "DEFAULT_CLI_BRAIN_DIR", cli_root), \
+                 mock.patch.object(telegram_bridge, "DEFAULT_IDE_BRAIN_DIR", ide_root), \
+                 mock.patch.dict(os.environ, {"BRIDGE_BACKEND": "agentapi"}, clear=False):
+                os.environ.pop("HERMES_BRAIN_DIR", None)
+                os.environ.pop("HERMES_BRAIN_DIRS", None)
+                # Under agentapi, App dir has priority; falls back to CLI dir when missing in App
+                with mock.patch.object(telegram_bridge._fs_utils, "DEFAULT_APP_BRAIN_DIR", app_root):
+                    self.assertEqual(telegram_bridge._brain_dir_paths()[0], app_root)
+                    self.assertEqual(
+                        os.path.realpath(telegram_bridge._transcript_path("conv-app-only") or ""),
+                        os.path.realpath(app_t),
+                    )
+                    self.assertEqual(
+                        os.path.realpath(telegram_bridge._transcript_path("conv-cli-only") or ""),
+                        os.path.realpath(cli_t),
+                    )
+                    # Explicit override restricts strictly to app_root
+                    self.assertIsNone(telegram_bridge._transcript_path("conv-cli-only", brain_dir=app_root))
+                    self.assertIsNone(telegram_bridge._transcript_path("conv-symlink"))
+
 
 if __name__ == "__main__":
     unittest.main()

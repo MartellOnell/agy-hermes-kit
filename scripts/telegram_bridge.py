@@ -48,7 +48,9 @@ import memory_store  # noqa: E402
 DEFAULT_SESSION_FILE = os.path.expanduser(
     "~/.gemini/config/plugin-data/agy-hermes-kit/telegram_sessions.json"
 )
-DEFAULT_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity/brain")
+DEFAULT_BRAIN_DIR = _fs_utils.DEFAULT_APP_BRAIN_DIR
+DEFAULT_CLI_BRAIN_DIR = _fs_utils.DEFAULT_CLI_BRAIN_DIR
+DEFAULT_IDE_BRAIN_DIR = _fs_utils.DEFAULT_IDE_BRAIN_DIR
 DEFAULT_MODEL = "gemini-helium-high"
 MODEL_ALIASES: dict[str, str] = {
     "helium": "gemini-helium-high",
@@ -319,13 +321,29 @@ def _default_model() -> str:
     return _resolve_model(env_model) if env_model else DEFAULT_MODEL
 
 
+def _brain_dir_paths(override: Optional[str] = None) -> list[str]:
+    if _detect_backend() == "agy":
+        default_dirs: tuple[str, ...] = (
+            DEFAULT_CLI_BRAIN_DIR,
+            DEFAULT_BRAIN_DIR,
+            DEFAULT_IDE_BRAIN_DIR,
+        )
+    else:
+        default_dirs = (
+            DEFAULT_BRAIN_DIR,
+            DEFAULT_CLI_BRAIN_DIR,
+            DEFAULT_IDE_BRAIN_DIR,
+        )
+    return _fs_utils.resolve_brain_dirs(
+        override,
+        default_dirs=default_dirs,
+        default_single=DEFAULT_BRAIN_DIR,
+        expected_default_single=_fs_utils.DEFAULT_APP_BRAIN_DIR,
+    )
+
+
 def _brain_dir_path(override: Optional[str] = None) -> str:
-    if override:
-        return os.path.expanduser(override)
-    env_dir = os.environ.get("HERMES_BRAIN_DIR", "").strip()
-    if env_dir:
-        return os.path.expanduser(env_dir)
-    return DEFAULT_BRAIN_DIR
+    return _brain_dir_paths(override)[0]
 
 
 def _reply_timeout_s() -> int:
@@ -1444,19 +1462,25 @@ def _extract_response_text(raw: str) -> tuple[str, Optional[str]]:
 def _transcript_path(conv_id: str, brain_dir: Optional[str] = None) -> Optional[str]:
     if not _is_valid_conv_id(conv_id):
         return None
-    root = os.path.realpath(_brain_dir_path(brain_dir))
-    logs_dir = os.path.realpath(os.path.join(root, conv_id.strip(), ".system_generated", "logs"))
-    try:
-        if os.path.commonpath([root, logs_dir]) != root:
-            return None
-    except ValueError:
-        return None
-    full_path = os.path.join(logs_dir, "transcript_full.jsonl")
-    if os.path.isfile(full_path):
-        return full_path
-    compact_path = os.path.join(logs_dir, "transcript.jsonl")
-    if os.path.isfile(compact_path):
-        return compact_path
+    cid = conv_id.strip()
+    for root_raw in _brain_dir_paths(brain_dir):
+        root = os.path.realpath(root_raw)
+        logs_dir = os.path.realpath(os.path.join(root, cid, ".system_generated", "logs"))
+        try:
+            if os.path.commonpath([root, logs_dir]) != root:
+                continue
+        except ValueError:
+            continue
+        for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+            cand = os.path.join(logs_dir, fname)
+            if os.path.islink(cand) or not os.path.isfile(cand):
+                continue
+            try:
+                if os.path.commonpath([root, os.path.realpath(cand)]) != root:
+                    continue
+            except ValueError:
+                continue
+            return cand
     return None
 
 
@@ -3049,6 +3073,7 @@ def main() -> int:
             "session_file": _session_file_path(),
             "media_dir": _media_dir_path(),
             "brain_dir": _brain_dir_path(),
+            "brain_dirs": _brain_dir_paths(),
             "errors": errors,
         }
         print(json.dumps(status, ensure_ascii=False, indent=2))

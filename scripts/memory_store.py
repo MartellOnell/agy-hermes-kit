@@ -44,7 +44,17 @@ DEFAULT_DB_PATH = os.path.expanduser(
 DEFAULT_MEMORIES_DIR = os.path.expanduser(
     "~/.gemini/config/plugin-data/agy-hermes-kit/memories"
 )
-DEFAULT_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity/brain")
+DEFAULT_BRAIN_DIR = _fs_utils.DEFAULT_APP_BRAIN_DIR
+DEFAULT_BRAIN_DIRS = _fs_utils.DEFAULT_BRAIN_DIRS
+
+
+def _resolve_brain_dirs(brain_dir: Optional[str] = None) -> list[str]:
+    return _fs_utils.resolve_brain_dirs(
+        brain_dir,
+        default_dirs=DEFAULT_BRAIN_DIRS,
+        default_single=DEFAULT_BRAIN_DIR,
+        expected_default_single=_fs_utils.DEFAULT_APP_BRAIN_DIR,
+    )
 
 MEMORY_CHAR_LIMIT = 2200
 USER_CHAR_LIMIT = 1375
@@ -1268,18 +1278,29 @@ def _parse_transcript_for_index(
 def sync_sessions(
     brain_dir: Optional[str] = None, db_path: Optional[str] = None
 ) -> dict[str, int]:
-    root = os.path.expanduser(brain_dir or DEFAULT_BRAIN_DIR)
+    roots = _resolve_brain_dirs(brain_dir)
     conn = connect(db_path)
     try:
-        root_readable = os.path.isdir(root)
-        has_entries = False
-        if root_readable:
+        active_roots: list[tuple[str, str]] = []
+        seen_real_roots: set[str] = set()
+        for root in roots:
+            if not os.path.isdir(root):
+                continue
             try:
                 with os.scandir(root) as it:
                     has_entries = next(it, None) is not None
             except OSError:
-                root_readable = False
-        if not root_readable or not has_entries:
+                continue
+            if not has_entries:
+                continue
+            real_root = os.path.realpath(root)
+            if real_root in seen_real_roots:
+                continue
+            seen_real_roots.add(real_root)
+            real_root_prefix = real_root if real_root.endswith(os.sep) else real_root + os.sep
+            active_roots.append((root, real_root_prefix))
+
+        if not active_roots:
             total_sessions = int(
                 conn.execute("SELECT COUNT(*) FROM indexed_sessions").fetchone()[0]
             )
@@ -1294,11 +1315,6 @@ def sync_sessions(
                 "total_sessions": total_sessions,
                 "total_messages": total_messages,
             }
-
-        real_root = os.path.realpath(root)
-        real_root_prefix = real_root + os.sep
-        pattern = os.path.join(glob.escape(root), "*", ".system_generated", "logs", "transcript.jsonl")
-        files = glob.glob(pattern)
 
         existing_rows = conn.execute(
             "SELECT conversation_id, file_path, mtime, size, parser_version FROM indexed_sessions"
@@ -1317,22 +1333,30 @@ def sync_sessions(
         indexed = 0
         skipped = 0
         seen_ids: set[str] = set()
+        candidates: dict[str, tuple[str, os.stat_result]] = {}
         parsed_batch: list[tuple[str, str, float, int, str, str, list[tuple[int, str, str, str, str]]]] = []
 
+        for root, real_root_prefix in active_roots:
+            pattern = os.path.join(glob.escape(root), "*", ".system_generated", "logs", "transcript.jsonl")
+            for path in glob.glob(pattern):
+                scanned += 1
+                conv_id = os.path.basename(
+                    os.path.dirname(os.path.dirname(os.path.dirname(path)))
+                )
+                try:
+                    lst = os.lstat(path)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                    continue
+                if not os.path.realpath(path).startswith(real_root_prefix):
+                    continue
+                prev_cand = candidates.get(conv_id)
+                if prev_cand is None or lst.st_mtime > prev_cand[1].st_mtime:
+                    candidates[conv_id] = (path, lst)
+
         # Parse changed transcripts BEFORE opening a SQLite write transaction
-        for path in files:
-            scanned += 1
-            conv_id = os.path.basename(
-                os.path.dirname(os.path.dirname(os.path.dirname(path)))
-            )
-            try:
-                lst = os.lstat(path)
-            except OSError:
-                continue
-            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-                continue
-            if not os.path.realpath(path).startswith(real_root_prefix):
-                continue
+        for conv_id, (path, lst) in candidates.items():
             seen_ids.add(conv_id)
             st = lst
             prev = existing.get(conv_id)
@@ -1341,6 +1365,7 @@ def sync_sessions(
                 and prev[0] == st.st_mtime
                 and prev[1] == st.st_size
                 and prev[2] >= TRANSCRIPT_PARSER_VERSION
+                and prev[3] == path
             ):
                 skipped += 1
                 continue
@@ -1402,11 +1427,13 @@ def sync_sessions(
                 conn.execute(f"RELEASE SAVEPOINT {sp_name}")
                 continue
 
+        active_prefixes = tuple(prefix for _, prefix in active_roots)
         stale_ids: list[str] = []
         for cid, meta in existing.items():
             if cid in seen_ids or not meta[3]:
                 continue
-            if not os.path.realpath(meta[3]).startswith(real_root_prefix):
+            real_meta_path = os.path.realpath(meta[3])
+            if not any(real_meta_path.startswith(prefix) for prefix in active_prefixes):
                 continue
             try:
                 os.lstat(meta[3])

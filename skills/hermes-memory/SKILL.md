@@ -17,7 +17,7 @@ Hermes Kit mirrors Hermes Agent's exact two-tier memory architecture, stored loc
   - `memories/MEMORY.md` (limit **2,200 chars**) — durable environment facts, conventions, lessons.
   - Injected **once** at `SessionStart` as a frozen snapshot with usage meters (`[X% — A/B chars]`) to protect prompt prefix caching.
 - **Tier 2 (Full-history SQLite FTS5 session index):**
-  - `memory.db` (`session_messages` + `session_messages_fts`, `unicode61`) incrementally indexes **all** local `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` files, including redacted `tool_calls` summaries (`role="tool"` / appended to `assistant`). Auto-reindexes on `parser_version` upgrades.
+  - `memory.db` (`session_messages` + `session_messages_fts`, `unicode61`) incrementally indexes **all** local Antigravity transcript roots (`~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`, and `~/.gemini/antigravity-ide/brain`, `*/.system_generated/logs/transcript.jsonl`; overridable via `HERMES_BRAIN_DIR` / `HERMES_BRAIN_DIRS`), including redacted `tool_calls` summaries (`role="tool"` / appended to `assistant`). Auto-reindexes on `parser_version` upgrades.
 - **Overflow structured archive:**
   - `memories` + `memories_fts` inside `memory.db` for longer/tagged project notes that shouldn't bloat `MEMORY.md`.
 
