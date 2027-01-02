@@ -1548,9 +1548,22 @@ def _enforce_safety_gate(
     allow_unsafe: bool = False,
     headless: Optional[bool] = None,
     conv_id: str = "",
+    backend: str = "",
+    workdir: str = "",
 ) -> None:
     eff_headless = loop_control.is_headless(conv_id or "default") if headless is None else bool(headless)
-    decision, reason = safety_gate.check_command(command, headless=eff_headless)
+    use_ag_local = (
+        (backend or "").strip().lower() == "local"
+        and not eff_headless
+        and not _is_truthy(os.environ.get("HERMES_LOCAL_SAFETY_GATE", "0"))
+    )
+    if use_ag_local:
+        decision, reason = safety_gate.check_local_command_with_ag_permissions(
+            command,
+            workdir=workdir,
+        )
+    else:
+        decision, reason = safety_gate.check_command(command, headless=eff_headless)
     if decision == "deny":
         raise ValueError(reason)
     if decision == "force_ask":
@@ -3482,7 +3495,9 @@ def manage_exec_backend(
         cmd_str = (command or "").strip()
         if not cmd_str:
             raise ValueError("command must not be empty for action='start_bg'.")
-        _enforce_safety_gate(cmd_str, allow_unsafe=allow_unsafe, conv_id=conv_id)
+        sess_for_wd = state["sessions"].get(session_id.strip()) if session_id.strip() else None
+        gate_wd = workdir or str((sess_for_wd or {}).get("cwd") or "") or str(pcfg.get("workdir") or "")
+        _enforce_safety_gate(cmd_str, allow_unsafe=allow_unsafe, conv_id=conv_id, backend=btype, workdir=gate_wd)
 
         sid = session_id.strip()
         sess_rec = state["sessions"].get(sid) if sid else None
@@ -3622,7 +3637,9 @@ def manage_exec_backend(
         cmd_str = (command or "").strip()
         if not cmd_str:
             raise ValueError("command must not be empty for action='run'.")
-        _enforce_safety_gate(cmd_str, allow_unsafe=allow_unsafe, conv_id=conv_id)
+        sess_for_wd = state["sessions"].get(session_id.strip()) if session_id.strip() else None
+        gate_wd = workdir or str((sess_for_wd or {}).get("cwd") or "") or str(pcfg.get("workdir") or "")
+        _enforce_safety_gate(cmd_str, allow_unsafe=allow_unsafe, conv_id=conv_id, backend=btype, workdir=gate_wd)
 
         sid = session_id.strip()
         sess_rec = state["sessions"].get(sid) if sid else None

@@ -7,12 +7,14 @@ Shared between `tool_loop_hook.py` (`PreToolUse` on `run_command`) and
 
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 import re
 import shlex
 import sys
-from typing import Optional
+import urllib.parse
+from typing import Any, Optional
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
@@ -917,6 +919,531 @@ def _token_checks_deny(text: str) -> Optional[str]:
         if reason:
             return reason
     return None
+
+
+DEFAULT_AG_CONFIG_FILE = os.path.expanduser("~/.gemini/config/config.json")
+DEFAULT_AG_PROJECTS_DIR = os.path.expanduser("~/.gemini/config/projects")
+DEFAULT_AGY_CLI_SETTINGS_FILE = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
+_MAX_AG_CONFIG_BYTES = 2 * 1024 * 1024
+_MAX_RULE_REGEX_LEN = 2048
+_MAX_PROJECT_FILES = 500
+_HIJACK_ENV_EXACT = frozenset({
+    "PATH",
+    "HOME",
+    "BASH_ENV",
+    "ENV",
+    "GIT_SSH_COMMAND",
+    "GIT_EXTERNAL_DIFF",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "LESSOPEN",
+})
+_HIJACK_ENV_PREFIXES = ("LD_", "DYLD_", "GIT_CONFIG")
+_BENIGN_ALLOW_WRAPPERS = frozenset({"timeout", "nohup", "nice", "env"})
+
+
+def _read_json_file_safe(path: str) -> Optional[dict[str, Any]]:
+    """Safely read a bounded non-symlink JSON object; return None on any error."""
+    if not path:
+        return None
+    expanded = os.path.expanduser(path)
+    try:
+        raw = _fs_utils.read_regular_file_bounded(expanded, _MAX_AG_CONFIG_BYTES)
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _normalize_ag_preset(raw: Any) -> str:
+    """Normalize AG/AGY preset or policy enum strings into turbo/auto/request_review/''."""
+    if raw is None or not isinstance(raw, str):
+        return ""
+    s = raw.strip().upper()
+    if not s or "INHERIT" in s or "UNSPECIFIED" in s:
+        return ""
+    if any(tok in s for tok in ("TURBO", "ALWAYS_PROCEED", "ALWAYS-PROCEED", "EAGER")):
+        return "turbo"
+    # Check restrictive modes BEFORE "AUTO" because strings like
+    # CASCADE_COMMANDS_AUTO_EXECUTION_OFF contain "AUTO_EXECUTION".
+    if any(
+        tok in s
+        for tok in (
+            "REQUEST_REVIEW",
+            "REQUEST-REVIEW",
+            "STRICT",
+            "DEFAULT",
+            "ACCEPT_EDITS",
+            "ACCEPT-EDITS",
+            "PROCEED_IN_SANDBOX",
+            "PROCEED-IN-SANDBOX",
+        )
+    ) or s == "OFF" or s.endswith("_OFF"):
+        return "request_review"
+    if s == "AUTO" or s.endswith("_AUTO") or "AUTO_DECIDE" in s:
+        return "auto"
+    return "request_review"
+
+
+def _extract_command_rules(grants: Any) -> dict[str, list[str]]:
+    """Extract `command(<target>)` rules from flat or nested permissionGrants dicts."""
+    result: dict[str, list[str]] = {"deny": [], "ask": [], "allow": []}
+    if not isinstance(grants, dict):
+        return result
+    sources: list[dict[str, Any]] = [grants]
+    nested = grants.get("permissionGrants")
+    if isinstance(nested, dict):
+        sources.append(nested)
+    for src in sources:
+        for bucket in ("deny", "ask", "allow"):
+            items = src.get(bucket)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, str):
+                    continue
+                stripped = item.strip()
+                if stripped.startswith("command(") and stripped.endswith(")"):
+                    inner = stripped[len("command(") : -1]
+                    if inner and stripped not in result[bucket]:
+                        result[bucket].append(stripped)
+    return result
+
+
+def _file_uri_to_path(uri: str) -> str:
+    if not isinstance(uri, str) or not uri.strip():
+        return ""
+    parsed = urllib.parse.urlparse(uri.strip())
+    if parsed.scheme.lower() != "file":
+        return ""
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        return ""
+    path = urllib.parse.unquote(parsed.path or "")
+    if not path:
+        return ""
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return ""
+
+
+def _find_matching_project(projects_dir: str, workdir: str) -> Optional[dict[str, Any]]:
+    """Return the most specific non-sidecar project config containing `workdir`."""
+    if not projects_dir:
+        return None
+    expanded_dir = os.path.expanduser(projects_dir)
+    if os.path.islink(expanded_dir) or not os.path.isdir(expanded_dir):
+        return None
+    try:
+        target_dir = os.path.realpath(os.path.expanduser(workdir)) if workdir else os.path.realpath(os.getcwd())
+    except OSError:
+        return None
+
+    try:
+        names = sorted(n for n in os.listdir(expanded_dir) if n.endswith(".json"))[:_MAX_PROJECT_FILES]
+    except OSError:
+        return None
+
+    best_proj: Optional[dict[str, Any]] = None
+    best_len = -1
+    for name in names:
+        proj = _read_json_file_safe(os.path.join(expanded_dir, name))
+        if not proj:
+            continue
+        proj_res = proj.get("projectResources")
+        resources = proj_res.get("resources") if isinstance(proj_res, dict) else None
+        if "sidecar" in proj and not (isinstance(resources, list) and resources):
+            continue
+        if not isinstance(resources, list):
+            continue
+        for res in resources:
+            if not isinstance(res, dict):
+                continue
+            folder_uri = res.get("folderUri")
+            if not isinstance(folder_uri, str):
+                git_folder = res.get("gitFolder")
+                if isinstance(git_folder, dict):
+                    folder_uri = git_folder.get("folderUri")
+            if not isinstance(folder_uri, str):
+                continue
+            folder_real = _file_uri_to_path(folder_uri)
+            if not folder_real:
+                continue
+            try:
+                if os.path.commonpath([target_dir, folder_real]) == folder_real:
+                    if len(folder_real) > best_len:
+                        best_len = len(folder_real)
+                        best_proj = proj
+            except ValueError:
+                continue
+    return best_proj
+
+
+def _detect_ag_surface(surface: str = "auto") -> str:
+    eff = (surface or "auto").strip().lower()
+    if eff in ("app", "cli"):
+        return eff
+    env_surface = os.environ.get("HERMES_AG_SURFACE", "").strip().lower()
+    if env_surface in ("app", "cli"):
+        return env_surface
+    has_cli_override = bool(os.environ.get("HERMES_AGY_CLI_SETTINGS_FILE", "").strip())
+    has_app_override = bool(os.environ.get("HERMES_AG_CONFIG_FILE", "").strip())
+    if has_cli_override and not has_app_override:
+        return "cli"
+    if has_app_override and not has_cli_override:
+        return "app"
+    for var_name in ("ANTIGRAVITY_EXECUTABLE_DATA_DIR", "HERMES_BRAIN_DIR"):
+        if "antigravity-cli" in os.environ.get(var_name, "").lower():
+            return "cli"
+    app_path = os.path.expanduser(os.environ.get("HERMES_AG_CONFIG_FILE", "").strip() or DEFAULT_AG_CONFIG_FILE)
+    cli_path = os.path.expanduser(os.environ.get("HERMES_AGY_CLI_SETTINGS_FILE", "").strip() or DEFAULT_AGY_CLI_SETTINGS_FILE)
+    if os.path.isfile(app_path):
+        return "app"
+    if os.path.isfile(cli_path):
+        return "cli"
+    return "app"
+
+
+def resolve_ag_permissions(workdir: str = "", surface: str = "auto") -> dict[str, Any]:
+    """Resolve active AG App or AGY CLI permission preset and `command(...)` rules."""
+    resolved_surface = _detect_ag_surface(surface)
+    default_out: dict[str, Any] = {
+        "source": "default",
+        "preset": "request_review",
+        "deny": [],
+        "ask": [],
+        "allow": [],
+    }
+    if resolved_surface == "app":
+        cfg_path = os.environ.get("HERMES_AG_CONFIG_FILE", "").strip() or DEFAULT_AG_CONFIG_FILE
+        projects_dir = os.environ.get("HERMES_AG_PROJECTS_DIR", "").strip() or DEFAULT_AG_PROJECTS_DIR
+        cfg = _read_json_file_safe(cfg_path)
+        if not cfg:
+            return default_out
+        us = cfg.get("userSettings") if isinstance(cfg.get("userSettings"), dict) else {}
+        preset = (
+            _normalize_ag_preset(us.get("permissionPreset"))
+            or _normalize_ag_preset(us.get("autoExecutionPolicy"))
+            or "request_review"
+        )
+        rules = _extract_command_rules(us.get("globalPermissionGrants"))
+        proj = _find_matching_project(projects_dir, workdir)
+        if proj:
+            proj_settings = proj.get("settings") if isinstance(proj.get("settings"), dict) else {}
+            proj_preset = (
+                _normalize_ag_preset(proj_settings.get("permissionPreset"))
+                or _normalize_ag_preset(proj_settings.get("autoExecutionPolicy"))
+            )
+            if proj_preset:
+                preset = proj_preset
+            proj_rules = _extract_command_rules(proj.get("permissionGrants"))
+            for bucket in ("deny", "ask", "allow"):
+                for item in proj_rules[bucket]:
+                    if item not in rules[bucket]:
+                        rules[bucket].append(item)
+        return {
+            "source": "app",
+            "preset": preset,
+            "deny": rules["deny"],
+            "ask": rules["ask"],
+            "allow": rules["allow"],
+        }
+
+    cli_path = os.environ.get("HERMES_AGY_CLI_SETTINGS_FILE", "").strip() or DEFAULT_AGY_CLI_SETTINGS_FILE
+    cfg = _read_json_file_safe(cli_path)
+    if not cfg:
+        return default_out
+    # Per CLI docs, explicit toolPermission overrides agentMode.
+    preset = (
+        _normalize_ag_preset(cfg.get("toolPermission"))
+        or _normalize_ag_preset(cfg.get("agentMode"))
+        or "request_review"
+    )
+    rules = _extract_command_rules(cfg.get("permissions"))
+    return {
+        "source": "cli",
+        "preset": preset,
+        "deny": rules["deny"],
+        "ask": rules["ask"],
+        "allow": rules["allow"],
+    }
+
+
+def _is_hijack_env_name(name: str) -> bool:
+    clean = str(name or "").strip()
+    if clean in _HIJACK_ENV_EXACT:
+        return True
+    return clean.startswith(_HIJACK_ENV_PREFIXES)
+
+
+def _strip_benign_wrappers_for_allow(tokens: list[str]) -> Optional[list[str]]:
+    """Strip benign wrappers (`timeout`, `nohup`, `nice`, safe `env`) for allow prefix matching.
+
+    Returns None when a hijacking env var or `env -S` split-string is encountered.
+    """
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        m_assign = _ENV_ASSIGN_RE.match(tok)
+        if m_assign:
+            if _is_hijack_env_name(m_assign.group(1)):
+                return None
+            idx += 1
+            continue
+        base = os.path.basename(tok.lstrip("\\")).lower()
+        if base in _BENIGN_ALLOW_WRAPPERS:
+            idx += 1
+            idx, payloads, assigns, _, _ = _consume_wrapper_opts(base, tokens, idx)
+            if payloads:
+                return None
+            for a in assigns:
+                ma = _ENV_ASSIGN_RE.match(a)
+                if ma and _is_hijack_env_name(ma.group(1)):
+                    return None
+            continue
+        break
+    return tokens[idx:]
+
+
+def _requires_exact_command_match(cmd_text: str) -> bool:
+    """Return True when shell constructs disable POSIX prefix allow-matching."""
+    n = len(cmd_text)
+    i = 0
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = cmd_text[i]
+        if ch == "\\" and not in_single and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single:
+            if ch == "`":
+                return True
+            if ch == "$" and i + 1 < n and cmd_text[i + 1] == "(":
+                return True
+        if not in_single and not in_double:
+            if ch in ("<", ">") and i + 1 < n and cmd_text[i + 1] == "(":
+                return True
+            if ch == "{":
+                j = i + 1
+                saw_comma = False
+                while j < n and cmd_text[j] not in ("}", " ", "\t", "\n", "\r"):
+                    if cmd_text[j] == ",":
+                        saw_comma = True
+                    j += 1
+                if saw_comma and j < n and cmd_text[j] == "}":
+                    return True
+        i += 1
+
+    pairs = lex_shell_tokens(cmd_text)
+    if pairs is None:
+        return True
+    for seg in _split_segments(pairs):
+        idx = 0
+        while idx < len(seg):
+            tok = seg[idx]
+            m_assign = _SHELL_ASSIGN_RE.match(tok)
+            if m_assign:
+                if _is_hijack_env_name(m_assign.group(1)):
+                    return True
+                idx += 1
+                continue
+            base = os.path.basename(tok.lstrip("\\")).lower()
+            if base in _EXPORT_BUILTINS:
+                for arg in seg[idx + 1 :]:
+                    m_exp = _SHELL_ASSIGN_RE.match(arg)
+                    if m_exp and _is_hijack_env_name(m_exp.group(1)):
+                        return True
+                break
+            if base in _BENIGN_ALLOW_WRAPPERS:
+                idx += 1
+                idx, payloads, assigns, _, _ = _consume_wrapper_opts(base, seg, idx)
+                if payloads:
+                    return True
+                for a in assigns:
+                    ma = _ENV_ASSIGN_RE.match(a)
+                    if ma and _is_hijack_env_name(ma.group(1)):
+                        return True
+                continue
+            break
+        if idx >= len(seg):
+            continue
+        first = seg[idx]
+        if first.startswith("$"):
+            return True
+        cmd_base = os.path.basename(first.lstrip("\\")).lower()
+        if cmd_base == "git":
+            for arg in seg[idx + 1 :]:
+                if arg == "--":
+                    break
+                if arg == "-c" or arg.startswith("--config-env") or (arg.startswith("-c") and not arg.startswith("--") and len(arg) > 2):
+                    return True
+        elif cmd_base == "tar":
+            for arg in seg[idx + 1 :]:
+                if arg == "--":
+                    break
+                if arg == "--to-command" or arg.startswith("--to-command=") or arg == "--checkpoint-action" or arg.startswith("--checkpoint-action="):
+                    return True
+    return False
+
+
+def _match_rule_on_tokens(
+    rule_target: str,
+    seg_tokens: list[str],
+    full_text: str,
+    *,
+    allow_prefix: bool,
+) -> bool:
+    if rule_target == "*":
+        return True
+    if rule_target.startswith("regex:"):
+        pat = rule_target[len("regex:") :]
+        if not pat or len(pat) > _MAX_RULE_REGEX_LEN:
+            return False
+        try:
+            return bool(re.fullmatch(pat, full_text))
+        except re.error:
+            return False
+    if full_text == rule_target:
+        return True
+    if not allow_prefix:
+        return False
+    pairs = lex_shell_tokens(rule_target)
+    if not pairs or any(is_sep for _, is_sep in pairs):
+        return False
+    rule_toks = [t for t, _ in pairs]
+    return len(seg_tokens) >= len(rule_toks) and seg_tokens[: len(rule_toks)] == rule_toks
+
+
+def _match_deny_or_ask_rules(cmd_text: str, rules: list[str]) -> Optional[str]:
+    if not rules:
+        return None
+    views = _extract_command_views(cmd_text)
+    for rule in rules:
+        if not (rule.startswith("command(") and rule.endswith(")")):
+            continue
+        target = rule[len("command(") : -1]
+        if not target:
+            continue
+        for view in views:
+            if target == "*" or view == target:
+                return rule
+            if target.startswith("regex:"):
+                if _match_rule_on_tokens(target, [], view, allow_prefix=False):
+                    return rule
+                continue
+            pairs = lex_shell_tokens(view)
+            if pairs is None:
+                continue
+            for seg in _split_segments(pairs):
+                if _match_rule_on_tokens(target, seg, view, allow_prefix=True):
+                    return rule
+                stripped = _strip_leading_wrappers(seg)
+                if stripped and stripped != seg:
+                    if _match_rule_on_tokens(target, stripped, view, allow_prefix=True):
+                        return rule
+    return None
+
+
+_REDIR_OPS = frozenset({">", "<", ">>", "<<", "<<<", ">&", "<&", "&>", "&>>", ">|", "<>"})
+
+
+def _split_command_segments_for_allow(pairs: list[tuple[str, bool]]) -> Optional[list[list[str]]]:
+    """Split lexed pairs into command segments, ignoring simple redirection targets."""
+    segs: list[list[str]] = []
+    cur: list[str] = []
+    i = 0
+    n = len(pairs)
+    while i < n:
+        tok, is_sep = pairs[i]
+        if is_sep:
+            if tok in _REDIR_OPS:
+                if i + 1 < n and not pairs[i + 1][1]:
+                    target = pairs[i + 1][0]
+                    if target.startswith(("/dev/tcp/", "/dev/udp/")):
+                        return None
+                    i += 2
+                    continue
+                return None
+            if cur:
+                segs.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+        i += 1
+    if cur:
+        segs.append(cur)
+    return segs
+
+
+def _match_allow_rules(cmd_text: str, rules: list[str]) -> bool:
+    if not rules:
+        return False
+    targets = [
+        r[len("command(") : -1]
+        for r in rules
+        if r.startswith("command(") and r.endswith(")") and len(r) > len("command()")
+    ]
+    if not targets:
+        return False
+    for target in targets:
+        if target == "*" or cmd_text == target:
+            return True
+        if target.startswith("regex:") and _match_rule_on_tokens(target, [], cmd_text, allow_prefix=False):
+            return True
+    if _requires_exact_command_match(cmd_text):
+        return False
+    pairs = lex_shell_tokens(cmd_text)
+    if pairs is None:
+        return False
+    segs = _split_command_segments_for_allow(pairs)
+    if not segs:
+        return False
+    for seg in segs:
+        stripped = _strip_benign_wrappers_for_allow(seg)
+        if not stripped:
+            return False
+        seg_text = " ".join(stripped)
+        if not any(_match_rule_on_tokens(target, stripped, seg_text, allow_prefix=True) for target in targets):
+            return False
+    return True
+
+
+def check_local_command_with_ag_permissions(
+    command: str,
+    *,
+    workdir: str = "",
+    surface: str = "auto",
+) -> tuple[str, str]:
+    """Evaluate a local interactive command against AG/AGY preset and `command(...)` rules."""
+    if _is_truthy(os.environ.get("HERMES_DISABLE_SAFETY_GATE", "0")):
+        return "", ""
+    text = re.sub(r"\\\r?\n", "", str(command or "")).strip()
+    if not text:
+        return "", ""
+    if _is_truthy(os.environ.get("HERMES_LOCAL_SAFETY_GATE", "0")):
+        return check_command(command, headless=False)
+
+    perms = resolve_ag_permissions(workdir=workdir, surface=surface)
+    denied = _match_deny_or_ask_rules(text, perms["deny"])
+    if denied:
+        return "deny", f"Blocked by Antigravity permission deny rule ({denied})."
+    asked = _match_deny_or_ask_rules(text, perms["ask"])
+    if asked:
+        return "force_ask", f"Requires confirmation per Antigravity permission ask rule ({asked})."
+    if _match_allow_rules(text, perms["allow"]):
+        return "", ""
+    if perms["preset"] == "turbo":
+        return "", ""
+    return check_command(command, headless=False)
 
 
 def check_command(

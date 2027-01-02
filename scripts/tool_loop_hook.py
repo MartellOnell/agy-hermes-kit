@@ -3,9 +3,12 @@
 
 Provides three pure-stdlib Hermes-style loop controls inside Antigravity:
   1. Smart Safety Gate (`PreToolUse` on `run_command`):
-     - hard `deny` for catastrophic filesystem/device wipes & fork bombs
-     - `force_ask` for remote pipe-to-shell, force push / hard reset,
-       recursive 777 chmod, and sensitive key/env network exfiltration
+     - local interactive `run_command` delegates 100% of permissions to AG/AGY
+       (unless `HERMES_LOCAL_SAFETY_GATE=1`, headless mode, or `auto_route` is active)
+     - headless Telegram/cron runs and `auto_route` runs enforce hard `deny` for
+       catastrophic filesystem/device wipes & fork bombs and `force_ask` for
+       remote pipe-to-shell, force push / hard reset, recursive 777 chmod, and
+       sensitive key/env network exfiltration
   2. Transparent `run_command` backend routing (`PreToolUse` `overwrite`):
      - when `exec_backends.get_auto_route_target()` returns a non-local profile,
        rewrites `CommandLine` to execute through `exec_backends.py --exec-profile`
@@ -441,6 +444,22 @@ def _handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         return {}
 
     conv_id = str(payload.get("conversationId") or "default").strip() or "default"
+    headless = loop_control.is_headless(conv_id)
+    enforce_local = _is_truthy(os.environ.get("HERMES_LOCAL_SAFETY_GATE", "0"))
+
+    # Always resolve auto_route first (fail closed on corrupt exec_backends.json).
+    try:
+        target_profile = exec_backends.get_auto_route_target()
+    except Exception as exc:
+        return {
+            "decision": "deny",
+            "reason": f"Hermes PreToolUse auto-route error (failing closed): {exc}",
+        }
+
+    # Interactive local run_command delegates 100% of permission checks to AG/AGY.
+    if not headless and not target_profile and not enforce_local:
+        return {}
+
     decision, reason = _check_safety_gate(cmd, conv_id=conv_id)
     if decision == "deny":
         return {"decision": "deny", "reason": reason}
@@ -478,7 +497,6 @@ def _handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
     overwrite: dict[str, Any] = {}
     try:
-        target_profile = exec_backends.get_auto_route_target()
         if target_profile:
             if is_direct_eb:
                 # Prevent escaping auto_route via direct `--exec-profile local` or alternate `--state-file`

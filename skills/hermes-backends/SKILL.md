@@ -78,7 +78,7 @@ description: >-
 ## Security Rules
 
 - Never store raw API keys, tokens, or PEM private keys in `config` — the store blocks secrets automatically. Use `api_key_env` (env var name) or `identity_file` (path).
-- `run` and `start_bg` enforce the unified Smart Safety Gate (`scripts/safety_gate.py`). `deny` rules always block; `force_ask` rules require `allow_unsafe: true` (or `HERMES_EXEC_ALLOW_UNSAFE=1`).
+- `run` and `start_bg` enforce the unified Smart Safety Gate (`scripts/safety_gate.py`) on headless runs and all non-local/remote backends (`docker`, `ssh`, `modal`, `daytona`, `singularity`): `deny` rules always block; `force_ask` rules require `allow_unsafe: true` (or `HERMES_EXEC_ALLOW_UNSAFE=1`). Local interactive `profile="local"` reads AG/AGY's active preset and `command(...)` rules (`~/.gemini/config/config.json`, matching `~/.gemini/config/projects/*.json`, or `~/.gemini/antigravity-cli/settings.json`); set `HERMES_LOCAL_SAFETY_GATE=1` to force the legacy Hermes gate locally.
 - Uploading files from `.ssh`, `.aws`, `.gnupg`, `.kube`, `.env*`, `config.json`, or `*.pem`/`*.key` is blocked by default.
 - Outputs are automatically secret-redacted and truncated to 32,768 chars.
 - Users can also inspect/switch the default profile from Telegram via `/backend [status|list|use <profile>|autoroute on|off]`.
